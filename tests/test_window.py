@@ -166,9 +166,7 @@ class TestCloseWithinGrace(WindowTimeoutTestCase):
 
 class TestUpdateTimeouts(WindowTimeoutTestCase):
     def test_new_values_applied(self) -> None:
-        detector = WindowDetector(
-            open_timeout_seconds=3600, close_timeout_seconds=3600
-        )
+        detector = WindowDetector(open_timeout_seconds=3600, close_timeout_seconds=3600)
         detector.update(self.closed())
         detector.update_timeouts(30, 120)
         self.assertEqual(detector._open_timeout, timedelta(seconds=30))

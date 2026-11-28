@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from homeassistant.util import dt as dt_util
@@ -186,40 +186,35 @@ class ScheduleEngine:
         if not room_schedule:
             return None
 
+        current_time = dt.time()
         day_schedule = room_schedule.get_schedule_for_mode(
             mode, dt, friday_weekend_start_hour, homeoffice_end_hour
+        ) or room_schedule.get_schedule_for_mode(
+            "normal", dt, friday_weekend_start_hour, homeoffice_end_hour
         )
-        if not day_schedule:
-            return None
+        next_change = (
+            day_schedule.get_next_change(current_time) if day_schedule else None
+        )
 
-        current_time = dt.time()
-        next_change = day_schedule.get_next_change(current_time)
-
-        if not next_change:
-            return None
-
-        next_time, next_temp = next_change
-
-        # Calculate next datetime
-        if next_time > current_time:
-            # Same day
-            next_dt = dt.replace(
-                hour=next_time.hour,
-                minute=next_time.minute,
-                second=0,
-                microsecond=0,
-            )
+        if next_change and next_change[0] > current_time:
+            next_time, next_temp = next_change
         else:
-            # Next day
-            from datetime import timedelta
-
-            next_dt = dt + timedelta(days=1)
-            next_dt = next_dt.replace(
-                hour=next_time.hour,
-                minute=next_time.minute,
-                second=0,
-                microsecond=0,
+            dt = (dt + timedelta(days=1)).replace(
+                hour=0, minute=0, second=0, microsecond=0
             )
+            tomorrow_schedule = room_schedule.get_schedule_for_mode(
+                mode, dt, friday_weekend_start_hour, homeoffice_end_hour
+            ) or room_schedule.get_schedule_for_mode(
+                "normal", dt, friday_weekend_start_hour, homeoffice_end_hour
+            )
+            if not tomorrow_schedule or not tomorrow_schedule.blocks:
+                return None
+            first_block = tomorrow_schedule.blocks[0]
+            next_time, next_temp = first_block.start_time, first_block.temperature
+
+        next_dt = dt.replace(
+            hour=next_time.hour, minute=next_time.minute, second=0, microsecond=0
+        )
 
         # Resolve special temps
         if isinstance(next_temp, str):

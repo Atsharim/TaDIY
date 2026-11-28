@@ -77,6 +77,8 @@ class HeatingController:
         self,
         current_temp: float,
         target_temp: float,
+        *,
+        overshoot_cutoff: float | None = None,
     ) -> tuple[bool, float]:
         """Determine if heating should be active.
 
@@ -116,6 +118,8 @@ class HeatingController:
 
         turn_on_threshold = target_temp - (self.hysteresis / 2)
         turn_off_threshold = target_temp + (self.hysteresis / 2)
+        if overshoot_cutoff is not None:
+            turn_off_threshold = max(turn_on_threshold, overshoot_cutoff)
 
         # --- Raw hysteresis decision ---
         desired = self._heating_active

@@ -109,6 +109,7 @@ control = _load(
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def make_controller(hysteresis=DEFAULT_HYSTERESIS):
     """Fresh controller bound to the fake clock."""
     c = control.HeatingController(hysteresis=hysteresis)
@@ -135,10 +136,13 @@ def states(results):
 # Fixtures
 # ---------------------------------------------------------------------------
 
+
 class TestHysteresis(unittest.TestCase):
     def setUp(self):
         CLOCK.set(_B0)
-        logging.getLogger("custom_components.tadiy.core.control").setLevel(logging.CRITICAL)
+        logging.getLogger("custom_components.tadiy.core.control").setLevel(
+            logging.CRITICAL
+        )
 
     def test_off_below_lower_threshold_first_reading_confirm_gate(self):
         """First cold reading only generates a confirmation, not a flip."""
@@ -151,6 +155,19 @@ class TestHysteresis(unittest.TestCase):
         ctrl = feed(make_controller(), [19.0, 19.0], 20.0)
         assert states(ctrl) == [False, True]
 
+    def test_overshoot_only_advances_shutoff(self):
+        ctrl = make_controller()
+
+        self.assertFalse(ctrl.should_heat(19.6, 20.0, overshoot_cutoff=19.5)[0])
+        self.assertTrue(ctrl.should_heat(19.6, 20.0, overshoot_cutoff=19.5)[0])
+
+        CLOCK.advance(30 * 60)
+        self.assertTrue(ctrl.should_heat(19.8, 20.0, overshoot_cutoff=19.5)[0])
+        self.assertEqual(
+            ctrl.should_heat(19.8, 20.0, overshoot_cutoff=19.5),
+            (False, 20.0),
+        )
+
     def test_off_at_upper_threshold_after_two_readings(self):
         ctrl = make_controller()
         # Force active state directly (white-box, cycle/confirm gates bypassed).
@@ -161,16 +178,16 @@ class TestHysteresis(unittest.TestCase):
 
     def test_back_on_after_dropping_below_lower_threshold(self):
         ctrl = make_controller()
-        feed(ctrl, [19.0, 19.0], 20.0)          # -> ON
+        feed(ctrl, [19.0, 19.0], 20.0)  # -> ON
         CLOCK.advance(6 * 60)
-        r = feed(ctrl, [19.5, 19.5], 20.0)      # below band, new value
-        assert states(r) == [True, True]        # ON only ends at >= 20.25
+        r = feed(ctrl, [19.5, 19.5], 20.0)  # below band, new value
+        assert states(r) == [True, True]  # ON only ends at >= 20.25
         CLOCK.advance(2 * 60)
-        r = feed(ctrl, [19.0, 19.0], 20.0)      # back through the band down
+        r = feed(ctrl, [19.0, 19.0], 20.0)  # back through the band down
         assert states(r) == [True, True]
         CLOCK.advance(6 * 60)
         r = feed(ctrl, [19.0, 19.0], 20.0)
-        assert states(r) == [True, True]        # remains ON below the switch-off threshold
+        assert states(r) == [True, True]  # remains ON below the switch-off threshold
 
     def test_exact_midpoint_keeps_state_and_no_flip_confirm(self):
         ctrl = make_controller()
@@ -193,8 +210,8 @@ class TestHysteresis(unittest.TestCase):
 
     def test_flip_confirm_count_resets_when_state_agrees_again(self):
         ctrl = make_controller()
-        ctrl.should_heat(19.0, 20.0)            # cold -> count 1
-        ctrl.should_heat(20.0, 20.0)            # in band -> reset
+        ctrl.should_heat(19.0, 20.0)  # cold -> count 1
+        ctrl.should_heat(20.0, 20.0)  # in band -> reset
         assert ctrl._flip_confirm_count == 0
 
 
@@ -231,9 +248,7 @@ class TestCycleAndReset(unittest.TestCase):
     def test_single_temperature_spike_does_not_switch_on(self):
         ctrl = make_controller()
 
-        assert states(feed(ctrl, [20.0, 19.0, 20.0], 20.0)) == [
-            False, False, False
-        ]
+        assert states(feed(ctrl, [20.0, 19.0, 20.0], 20.0)) == [False, False, False]
         assert ctrl._flip_confirm_count == 0
 
     def test_target_step_down_lifts_cycle_guard(self):

@@ -181,7 +181,12 @@ class RoomOrchestrator:
         return 20.0, True  # Enforce a sensible default
 
     def calculate_heating_decision(
-        self, fused_temp: float | None, target_temp: float, hvac_mode: str
+        self,
+        fused_temp: float | None,
+        target_temp: float,
+        hvac_mode: str,
+        *,
+        overshoot_cutoff: float | None = None,
     ) -> bool:
         """Determine if heating should be active based on current state."""
         if fused_temp is None or target_temp is None:
@@ -193,7 +198,7 @@ class RoomOrchestrator:
 
         # Basic hysteresis / PID check
         should_heat, _ = self.coordinator.heating_controller.should_heat(
-            fused_temp, target_temp
+            fused_temp, target_temp, overshoot_cutoff=overshoot_cutoff
         )
 
         return should_heat

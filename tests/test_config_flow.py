@@ -36,10 +36,13 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         def callback(fn):
             return fn
+
         ha_core.HomeAssistant = HomeAssistant
         ha_core.callback = callback
         sys.modules["homeassistant.core"] = ha_core
@@ -70,25 +73,43 @@ def _install_stubs():
 
     if "homeassistant.helpers.selector" not in sys.modules:
         ha_sel = types.ModuleType("homeassistant.helpers.selector")
+
         class TextSelector:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class EntitySelector:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class EntitySelectorConfig:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class NumberSelector:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class NumberSelectorConfig:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class NumberSelectorMode:
             BOX = "box"
             SLIDER = "slider"
+
         class SelectSelector:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class SelectSelectorConfig:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         class SelectOptionDict:
-            def __init__(self, *a, **k): pass
+            def __init__(self, *a, **k):
+                pass
+
         ha_sel.TextSelector = TextSelector
         ha_sel.EntitySelector = EntitySelector
         ha_sel.EntitySelectorConfig = EntitySelectorConfig
@@ -109,10 +130,13 @@ def _install_stubs():
 
     if "homeassistant.util.dt" not in sys.modules:
         ha_dt = types.ModuleType("homeassistant.util.dt")
+
         def utcnow() -> datetime:
             return datetime.now(timezone.utc)
+
         def now() -> datetime:
             return datetime.now(timezone.utc)
+
         ha_dt.utcnow = utcnow
         ha_dt.now = now
         sys.modules["homeassistant.util.dt"] = ha_dt
@@ -144,7 +168,12 @@ def _install_stubs():
             return {"type": "create_entry", "title": title, "data": data}
 
         def async_show_form(self, step_id, data_schema=None, errors=None):
-            return {"type": "form", "step_id": step_id, "data_schema": data_schema, "errors": errors or {}}
+            return {
+                "type": "form",
+                "step_id": step_id,
+                "data_schema": data_schema,
+                "errors": errors or {},
+            }
 
         def async_abort(self, reason):
             return {"type": "abort", "reason": reason}

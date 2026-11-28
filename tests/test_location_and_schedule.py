@@ -27,8 +27,10 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         ha_core.HomeAssistant = HomeAssistant
         sys.modules["homeassistant.core"] = ha_core
         ha.core = ha_core
@@ -45,10 +47,13 @@ def _install_stubs():
 
     if "homeassistant.util.dt" not in sys.modules:
         ha_dt = types.ModuleType("homeassistant.util.dt")
+
         def utcnow() -> datetime:
             return datetime.now(timezone.utc)
+
         def now() -> datetime:
             return datetime.now(timezone.utc)
+
         ha_dt.utcnow = utcnow
         ha_dt.now = now
         ha_dt.parse_datetime = lambda s: datetime.fromisoformat(s) if s else None
@@ -118,8 +123,12 @@ class TestLocationManager(unittest.TestCase):
         """Forced away with immediate=True applies full reduction immediately."""
         self.mgr.set_manual_override(False, immediate=True)
         self.assertTrue(self.mgr.is_away_mode_active())
-        self.assertGreaterEqual(self.mgr.get_away_duration_seconds(), AWAY_PARTIAL_PERIOD)
-        target = self.mgr.get_gradual_away_target(scheduled_target=21.0, away_target=17.0)
+        self.assertGreaterEqual(
+            self.mgr.get_away_duration_seconds(), AWAY_PARTIAL_PERIOD
+        )
+        target = self.mgr.get_gradual_away_target(
+            scheduled_target=21.0, away_target=17.0
+        )
         self.assertEqual(target, 17.0)
 
     def test_manual_override_away_gradual(self):
@@ -127,17 +136,23 @@ class TestLocationManager(unittest.TestCase):
         self.mgr.set_manual_override(False, immediate=False)
         self.assertTrue(self.mgr.is_away_mode_active())
         # In grace period (<30 min), scheduled target is retained
-        target = self.mgr.get_gradual_away_target(scheduled_target=21.0, away_target=17.0)
+        target = self.mgr.get_gradual_away_target(
+            scheduled_target=21.0, away_target=17.0
+        )
         self.assertEqual(target, 21.0)
 
         # Advance clock by 40 minutes (partial period)
         self.clock["now"] = _B0 + timedelta(minutes=40)
-        target_partial = self.mgr.get_gradual_away_target(scheduled_target=21.0, away_target=17.0)
+        target_partial = self.mgr.get_gradual_away_target(
+            scheduled_target=21.0, away_target=17.0
+        )
         self.assertEqual(target_partial, 19.0)  # 21 - 2 = 19
 
         # Advance clock past 2 hours (full reduction)
         self.clock["now"] = _B0 + timedelta(hours=3)
-        target_full = self.mgr.get_gradual_away_target(scheduled_target=21.0, away_target=17.0)
+        target_full = self.mgr.get_gradual_away_target(
+            scheduled_target=21.0, away_target=17.0
+        )
         self.assertEqual(target_full, 17.0)
 
     def test_manual_override_home_clears_away(self):
@@ -148,7 +163,9 @@ class TestLocationManager(unittest.TestCase):
         self.mgr.set_manual_override(True)
         self.assertFalse(self.mgr.is_away_mode_active())
         self.assertEqual(self.mgr.get_away_duration_seconds(), 0.0)
-        target = self.mgr.get_gradual_away_target(scheduled_target=21.0, away_target=17.0)
+        target = self.mgr.get_gradual_away_target(
+            scheduled_target=21.0, away_target=17.0
+        )
         self.assertEqual(target, 21.0)
 
     def test_persistence_roundtrip(self):
@@ -197,6 +214,24 @@ class TestHomeofficeScheduleLogic(unittest.TestCase):
             homeoffice_daily=self.homeoffice_daily,
         )
 
+    def test_next_change_across_weekday_and_weekend_uses_tomorrows_schedule(self):
+        from custom_components.tadiy.core.schedule import ScheduleEngine
+
+        engine = ScheduleEngine(frost_protection_temp=7.0)
+        self.normal_weekday.blocks[0].temperature = 18.5
+        self.normal_weekend.blocks[0].temperature = 19.5
+        engine.update_room_schedule("Wohnzimmer", self.schedule)
+
+        for evening, midnight, temperature in (
+            (datetime(2026, 11, 27, 23, 30), datetime(2026, 11, 28), 19.5),
+            (datetime(2026, 11, 29, 23, 30), datetime(2026, 11, 30), 18.5),
+        ):
+            with self.subTest(evening=evening):
+                self.assertEqual(
+                    engine.get_next_schedule_change("Wohnzimmer", "normal", evening),
+                    (midnight, temperature),
+                )
+
     def test_homeoffice_during_day(self):
         """During work hours on Wednesday (14:00), homeoffice schedule is active."""
         wednesday_14 = datetime(2026, 11, 11, 14, 0, 0)
@@ -219,7 +254,9 @@ class TestHomeofficeScheduleLogic(unittest.TestCase):
         # Check that temperature corresponds to normal weekday evening (21.5°C)
         self.assertEqual(sched.get_temperature(time(17, 30), 12.0), 21.5)
 
-    def test_homeoffice_friday_evening_reverts_to_weekend_if_friday_weekend_active(self):
+    def test_homeoffice_friday_evening_reverts_to_weekend_if_friday_weekend_active(
+        self,
+    ):
         """On Friday evening with friday_weekend_start_hour=16, reverts to weekend schedule."""
         friday_18 = datetime(2026, 11, 13, 18, 0, 0)
         sched = self.schedule.get_schedule_for_mode(
@@ -248,6 +285,7 @@ class TestHomeofficeTomorrow(unittest.TestCase):
     def test_homeoffice_tomorrow_activation_on_rollover(self):
         """When homeoffice_tomorrow is scheduled and date advances, it activates homeoffice today."""
         from datetime import date
+
         # Mock a coordinator object with homeoffice_tomorrow logic
         class CoordinatorMock:
             def __init__(self):

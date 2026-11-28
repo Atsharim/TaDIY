@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -326,13 +326,16 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             today = now.date()
             if self._homeoffice_tomorrow:
                 set_date = getattr(self, "_homeoffice_tomorrow_set_date", None)
-                if set_date is not None and today > set_date:
-                    _LOGGER.info(
-                        "TaDIY: Activating scheduled Homeoffice for today (%s)", today
-                    )
+                if set_date is None or today > set_date:
                     self._homeoffice_tomorrow = False
                     self._homeoffice_tomorrow_set_date = None
-                    self.set_hub_mode(HUB_MODE_HOMEOFFICE)
+                    if set_date is not None and today == set_date + timedelta(days=1):
+                        _LOGGER.info(
+                            "TaDIY: Activating scheduled Homeoffice for today (%s)",
+                            today,
+                        )
+                        self.set_hub_mode(HUB_MODE_HOMEOFFICE)
+                    await self.async_save_schedules()
 
             # Auto-reset single-day homeoffice mode at homeoffice_end_hour or midnight
             single_day = self.global_settings.get(
@@ -349,20 +352,21 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 started_time = getattr(self, "_homeoffice_started_time", None)
 
                 should_reset = False
-                if started_date is not None:
-                    if today != started_date:
-                        should_reset = True
-                    elif (
-                        single_day not in ("midnight", "mitternacht")
-                        and end_hour < 24
-                        and now.hour >= end_hour
+                if started_date is None:
+                    should_reset = True
+                elif today != started_date:
+                    should_reset = True
+                elif (
+                    single_day not in ("midnight", "mitternacht")
+                    and end_hour < 24
+                    and now.hour >= end_hour
+                ):
+                    if (
+                        started_time is None
+                        or started_time.hour < end_hour
+                        or (now - started_time).total_seconds() > 3600
                     ):
-                        if (
-                            started_time is None
-                            or started_time.hour < end_hour
-                            or (now - started_time).total_seconds() > 3600
-                        ):
-                            should_reset = True
+                        should_reset = True
 
                 if should_reset:
                     _LOGGER.info(
@@ -371,6 +375,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                         end_hour if (started_date and today == started_date) else 0,
                     )
                     self.set_hub_mode(HUB_MODE_NORMAL)
+                    await self.async_save_schedules()
 
             # Update weather forecast periodically (every 30 min)
             await self._update_weather_forecast()
@@ -609,10 +614,23 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                         DEFAULT_HOMEOFFICE_END_HOUR,
                     )
                 ),
-                CONF_HOMEOFFICE_SINGLE_DAY: bool(
-                    self.config_data.get(
+                CONF_HOMEOFFICE_SINGLE_DAY: (
+                    False
+                    if self.config_data.get(
                         CONF_HOMEOFFICE_SINGLE_DAY,
                         DEFAULT_HOMEOFFICE_SINGLE_DAY,
+                    )
+                    in (False, "false")
+                    else (
+                        "midnight"
+                        if str(
+                            self.config_data.get(
+                                CONF_HOMEOFFICE_SINGLE_DAY,
+                                DEFAULT_HOMEOFFICE_SINGLE_DAY,
+                            )
+                        ).lower()
+                        in ("midnight", "mitternacht")
+                        else "feierabend"
                     )
                 ),
                 CONF_VALVE_PROTECTION_DAY: int(
@@ -808,6 +826,55 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 DEFAULT_FROST_PROTECTION_TEMP,
             )
 
+            # Restore homeoffice tracking
+            started_date_str = hub_data.get("homeoffice_started_date")
+            try:
+                self._homeoffice_started_date = (
+                    date.fromisoformat(started_date_str) if started_date_str else None
+                )
+            except (ValueError, TypeError):
+                self._homeoffice_started_date = None
+
+            started_time_str = hub_data.get("homeoffice_started_time")
+            try:
+                self._homeoffice_started_time = (
+                    datetime.fromisoformat(started_time_str)
+                    if started_time_str
+                    else None
+                )
+            except (ValueError, TypeError):
+                self._homeoffice_started_time = None
+
+            self._homeoffice_tomorrow = hub_data.get("homeoffice_tomorrow", False)
+            tomorrow_date_str = hub_data.get("homeoffice_tomorrow_set_date")
+            try:
+                self._homeoffice_tomorrow_set_date = (
+                    date.fromisoformat(tomorrow_date_str) if tomorrow_date_str else None
+                )
+            except (ValueError, TypeError):
+                self._homeoffice_tomorrow_set_date = None
+
+            # Auto-reset stale homeoffice on startup
+            if self.hub_mode == HUB_MODE_HOMEOFFICE:
+                single_day = self.global_settings.get(
+                    CONF_HOMEOFFICE_SINGLE_DAY, DEFAULT_HOMEOFFICE_SINGLE_DAY
+                )
+                if single_day not in (False, "false"):
+                    today = dt_util.now().date()
+                    if (
+                        self._homeoffice_started_date is None
+                        or self._homeoffice_started_date != today
+                    ):
+                        _LOGGER.info(
+                            "TaDIY: Stale Homeoffice mode on startup (started: %s, today: %s), resetting to normal",
+                            self._homeoffice_started_date,
+                            today,
+                        )
+                        self.hub_mode = HUB_MODE_NORMAL
+                        self._homeoffice_started_date = None
+                        self._homeoffice_started_time = None
+                        self.hass.async_create_task(self.async_save_schedules())
+
             # Load custom modes
             saved_modes = hub_data.get("custom_modes", [])
             if saved_modes:
@@ -837,6 +904,22 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                     "current_mode": self.hub_mode,
                     "frost_protection_temp": self.frost_protection_temp,
                     "custom_modes": self.custom_modes,
+                    "homeoffice_started_date": (
+                        self._homeoffice_started_date.isoformat()
+                        if self._homeoffice_started_date
+                        else None
+                    ),
+                    "homeoffice_started_time": (
+                        self._homeoffice_started_time.isoformat()
+                        if getattr(self, "_homeoffice_started_time", None)
+                        else None
+                    ),
+                    "homeoffice_tomorrow": getattr(self, "_homeoffice_tomorrow", False),
+                    "homeoffice_tomorrow_set_date": (
+                        self._homeoffice_tomorrow_set_date.isoformat()
+                        if getattr(self, "_homeoffice_tomorrow_set_date", None)
+                        else None
+                    ),
                 },
                 "rooms": {},
             }
@@ -940,6 +1023,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         if isinstance(self.data, dict):
             self.data["homeoffice_tomorrow"] = self._homeoffice_tomorrow
         self.async_update_listeners()
+        self.hass.async_create_task(self.async_save_schedules())
         _LOGGER.info(
             "TaDIY: Scheduled Homeoffice for tomorrow set to: %s",
             self._homeoffice_tomorrow,
@@ -2473,46 +2557,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 )
                 base_target = adjusted
 
-        # Apply overshoot compensation if learned (helps On/Off TRVs and old radiators)
-        # Suppress for 5 minutes after a schedule block change to prevent bounce
-        schedule_change_lockout = False
-        if self._schedule_change_at is not None:
-            elapsed = (dt_util.utcnow() - self._schedule_change_at).total_seconds()
-            if elapsed < 300:
-                schedule_change_lockout = True
-
-        if base_target is not None and hasattr(self, "overshoot_manager"):
-            current_temp = self.get_current_temperature()
-            outdoor_temp = self._cached_outdoor_temp
-
-            # Update overshoot tracking with current temperature
-            if current_temp is not None:
-                new_overshoot_sample = self.overshoot_manager.update_temperature(
-                    self.room_config.name, current_temp, outdoor_temp
-                )
-                if new_overshoot_sample:
-                    self.hass.async_create_task(self.async_save_overshoot())
-
-            # Get compensated target (skip during schedule change lockout)
-            if not schedule_change_lockout:
-                compensated = self.overshoot_manager.get_compensated_target(
-                    self.room_config.name, base_target
-                )
-                if abs(compensated - base_target) > 0.05:
-                    self.debug(
-                        "heating",
-                        "Overshoot compensation applied: base=%.1f°C, compensated=%.1f°C",
-                        base_target,
-                        compensated,
-                    )
-                    base_target = compensated
-            else:
-                self.debug(
-                    "heating",
-                    "Overshoot compensation suppressed (schedule block changed %.0fs ago)",
-                    elapsed,
-                )
-
         # Apply window neighbor & house setback if enabled (Punkt 2)
         self._neighbor_window_open = False
         self._house_window_open = False
@@ -2960,6 +3004,14 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self.sensor_manager.update_temp_drop_detection(fused_temp)
         window_open = self.sensor_manager.is_window_open()
 
+        # Update overshoot tracking with current temperature
+        if hasattr(self, "overshoot_manager") and fused_temp is not None:
+            new_overshoot_sample = self.overshoot_manager.update_temperature(
+                self.room_config.name, fused_temp, outdoor_temp
+            )
+            if new_overshoot_sample:
+                self.hass.async_create_task(self.async_save_overshoot())
+
         # 2. Get Hub and TRV states
         hub_mode = self.get_hub_mode()
         trv_state = self.trv_manager.get_current_trv_state()
@@ -3101,6 +3153,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             await self.async_save_valve_protection()
 
         # 6. Apply Target if needed and store commanded target
+        overshoot_cutoff = None
         if enforce_target and final_target is not None:
             # Validate target within min/max range
             clamped_target = max(MIN_TEMP, min(final_target, MAX_TEMP))
@@ -3114,10 +3167,29 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 )
                 final_target = clamped_target
 
+            recent_schedule_change = (
+                self._schedule_change_at is not None
+                and dt_util.utcnow() - self._schedule_change_at < timedelta(minutes=5)
+            )
+            if (
+                self.room_config.use_hvac_off_for_low_temp
+                and not valve_cycling_active
+                and not recent_schedule_change
+            ):
+                compensated = self.overshoot_manager.get_compensated_target(
+                    self.room_config.name, final_target
+                )
+                if compensated < final_target - 0.05:
+                    overshoot_cutoff = max(
+                        compensated,
+                        final_target - self.heating_controller.hysteresis / 2,
+                    )
+
             should_heat = self.orchestrator.calculate_heating_decision(
                 fused_temp=fused_temp,
                 target_temp=final_target,
                 hvac_mode="heat",
+                overshoot_cutoff=overshoot_cutoff,
             )
 
             # Hub mode "off" or window open timeout reached: never heat
@@ -3312,12 +3384,11 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
 
         # Determine human-readable target source description
         if active_override:
-            until_str = (
-                active_override.valid_until.strftime("%H:%M")
-                if active_override.valid_until
-                else "Dauerhaft"
+            expiry = active_override.expires_at
+            duration = (
+                f"bis {dt_util.as_local(expiry):%H:%M}" if expiry else "dauerhaft"
             )
-            target_source = f"Manueller Override ({active_override.override_temp:.1f}°C bis {until_str})"
+            target_source = f"Manueller Override ({active_override.override_temp:.1f}°C, {duration})"
         elif self._manual_room_off:
             target_source = "Raum manuell AUS"
         elif hub_mode == "away":
@@ -3333,7 +3404,20 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         elif hub_mode == "off":
             target_source = "System AUS (Frostschutz)"
         elif scheduled_target is not None:
-            sched_label = "Wochenende" if dt_util.now().weekday() >= 5 else "Wochentag"
+            friday_weekend_start_hour = DEFAULT_FRIDAY_WEEKEND_START_HOUR
+            if self.hub_coordinator:
+                friday_weekend_start_hour = self.hub_coordinator.global_settings.get(
+                    CONF_FRIDAY_WEEKEND_START_HOUR, DEFAULT_FRIDAY_WEEKEND_START_HOUR
+                )
+            now_dt = dt_util.now()
+            is_friday_weekend = (
+                now_dt.weekday() == 4 and now_dt.hour >= friday_weekend_start_hour
+            )
+            sched_label = (
+                "Wochenende"
+                if (now_dt.weekday() >= 5 or is_friday_weekend)
+                else "Wochentag"
+            )
             target_source = f"Zeitplan ({sched_label}: {scheduled_target:.1f}°C)"
         else:
             target_source = "Standard-Sollwert"
@@ -3360,11 +3444,17 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             else:
                 decision_reason = "Heizbedarf aktiv"
         else:
-            decision_reason = (
-                f"Zieltemperatur erreicht / Hysterese im Leerlauf (Ist: {fused_temp:.1f}°C, Soll: {final_target:.1f}°C)"
-                if (fused_temp is not None and final_target is not None)
-                else "Leerlauf / Sollwert erreicht"
-            )
+            if (
+                fused_temp is not None
+                and final_target is not None
+                and overshoot_cutoff is not None
+                and fused_temp >= overshoot_cutoff
+            ):
+                decision_reason = f"Zieltemperatur erreicht / Overshoot-Vorabschaltung (Ist: {fused_temp:.1f}°C, Soll: {final_target:.1f}°C, Vorabschaltung: {overshoot_cutoff:.1f}°C)"
+            elif fused_temp is not None and final_target is not None:
+                decision_reason = f"Zieltemperatur erreicht / Hysterese im Leerlauf (Ist: {fused_temp:.1f}°C, Soll: {final_target:.1f}°C)"
+            else:
+                decision_reason = "Leerlauf / Sollwert erreicht"
 
         # 8. Create RoomData using COMMANDED target (not TRV feedback)
         room_data = RoomData(

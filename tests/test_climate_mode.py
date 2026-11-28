@@ -36,10 +36,13 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         def callback(fn):
             return fn
+
         ha_core.HomeAssistant = HomeAssistant
         ha_core.callback = callback
         sys.modules["homeassistant.core"] = ha_core
@@ -57,16 +60,20 @@ def _install_stubs():
 
     if "homeassistant.util.dt" not in sys.modules:
         ha_dt = types.ModuleType("homeassistant.util.dt")
+
         def utcnow() -> datetime:
             return datetime.now(timezone.utc)
+
         ha_dt.utcnow = utcnow
         sys.modules["homeassistant.util.dt"] = ha_dt
         ha_util.dt = ha_dt
 
     if "homeassistant.const" not in sys.modules:
         ha_const = types.ModuleType("homeassistant.const")
+
         class UnitOfTemperature:
             CELSIUS = "°C"
+
         ha_const.UnitOfTemperature = UnitOfTemperature
         ha_const.ATTR_TEMPERATURE = "temperature"
         ha_const.STATE_UNAVAILABLE = "unavailable"
@@ -76,8 +83,10 @@ def _install_stubs():
 
     if "homeassistant.config_entries" not in sys.modules:
         ha_cfg = types.ModuleType("homeassistant.config_entries")
+
         class ConfigEntry:
             entry_id = "test_entry"
+
         ha_cfg.ConfigEntry = ConfigEntry
         sys.modules["homeassistant.config_entries"] = ha_cfg
 
@@ -88,20 +97,25 @@ def _install_stubs():
 
     if "homeassistant.components.climate" not in sys.modules:
         ha_clim = types.ModuleType("homeassistant.components.climate")
+
         class HVACMode(str, Enum):
             OFF = "off"
             HEAT = "heat"
             AUTO = "auto"
+
         class HVACAction(str, Enum):
             OFF = "off"
             HEATING = "heating"
             IDLE = "idle"
+
         class ClimateEntityFeature:
             TARGET_TEMPERATURE = 1
             TURN_OFF = 256
             TURN_ON = 512
+
         class ClimateEntity:
             pass
+
         ha_clim.HVACMode = HVACMode
         ha_clim.HVACAction = HVACAction
         ha_clim.ClimateEntityFeature = ClimateEntityFeature
@@ -120,19 +134,24 @@ def _install_stubs():
 
     if "homeassistant.helpers.update_coordinator" not in sys.modules:
         ha_uc = types.ModuleType("homeassistant.helpers.update_coordinator")
+
         class CoordinatorEntity:
             def __init__(self, coordinator):
                 self.coordinator = coordinator
+
             def async_write_ha_state(self):
                 pass
+
         ha_uc.CoordinatorEntity = CoordinatorEntity
         sys.modules["homeassistant.helpers.update_coordinator"] = ha_uc
 
     if "homeassistant.helpers.storage" not in sys.modules:
         ha_st = types.ModuleType("homeassistant.helpers.storage")
+
         class Store:
             def __init__(self, *args, **kwargs):
                 pass
+
         ha_st.Store = Store
         sys.modules["homeassistant.helpers.storage"] = ha_st
 
@@ -266,7 +285,9 @@ class TestClimateModeAndAction(unittest.TestCase):
 
     def test_window_open_stop_forces_climate_off(self):
         """Window open heating_should_stop: mode is OFF, action is OFF."""
-        self.coord.data.window_state = WindowState(is_open=True, heating_should_stop=True)
+        self.coord.data.window_state = WindowState(
+            is_open=True, heating_should_stop=True
+        )
         self.coord._commanded_hvac_mode = "off"
 
         self.assertEqual(self.entity.hvac_mode, HVACMode.OFF)

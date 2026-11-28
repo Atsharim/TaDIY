@@ -27,8 +27,10 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         ha_core.HomeAssistant = HomeAssistant
         sys.modules["homeassistant.core"] = ha_core
         ha.core = ha_core
@@ -45,10 +47,13 @@ def _install_stubs():
 
     if "homeassistant.util.dt" not in sys.modules:
         ha_dt = types.ModuleType("homeassistant.util.dt")
+
         def utcnow() -> datetime:
             return datetime.now(timezone.utc)
+
         def now() -> datetime:
             return datetime.now(timezone.utc)
+
         ha_dt.utcnow = utcnow
         ha_dt.now = now
         ha_dt.parse_datetime = lambda s: datetime.fromisoformat(s) if s else None
@@ -131,7 +136,9 @@ class TestSafetyManager(unittest.TestCase):
 
         # 35 minutes later (> 30 min timeout): room at 20.5°C (not cooled down)
         self.clock["now"] = _B0 + timedelta(minutes=35)
-        state = self.mgr.check_safety(current_temp=20.5, target_temp=18.0, heating_active=False)
+        state = self.mgr.check_safety(
+            current_temp=20.5, target_temp=18.0, heating_active=False
+        )
         self.assertTrue(state.valve_stuck_open)
         self.assertTrue(state.any_alert)
         self.assertEqual(state.active_problem_type, "valve_stuck_open")
@@ -139,7 +146,9 @@ class TestSafetyManager(unittest.TestCase):
 
         # Room cools down back below delta threshold
         self.clock["now"] = _B0 + timedelta(minutes=50)
-        state_cleared = self.mgr.check_safety(current_temp=18.5, target_temp=18.0, heating_active=False)
+        state_cleared = self.mgr.check_safety(
+            current_temp=18.5, target_temp=18.0, heating_active=False
+        )
         self.assertFalse(state_cleared.valve_stuck_open)
         self.assertFalse(state_cleared.any_alert)
 
@@ -197,7 +206,9 @@ class TestSafetyManager(unittest.TestCase):
             trv_targets=[5.0],
         )
         self.assertTrue(state.heating_failure)
-        self.assertIn("Thermostat übernimmt Heizbefehl nicht", state.active_problem_description)
+        self.assertIn(
+            "Thermostat übernimmt Heizbefehl nicht", state.active_problem_description
+        )
 
     def test_heating_failure_suppressed_when_trv_is_actively_hot(self):
         """Heating failure is suppressed if radiator TRV is actively hot (heating is physically working)."""
@@ -229,7 +240,9 @@ class TestSafetyManager(unittest.TestCase):
 
         # 35 minutes later (> 30 min timeout): room dropped to 18.8°C (no rise >= 0.2°C)
         self.clock["now"] = _B0 + timedelta(minutes=35)
-        state = self.mgr.check_safety(current_temp=18.8, target_temp=21.0, heating_active=True)
+        state = self.mgr.check_safety(
+            current_temp=18.8, target_temp=21.0, heating_active=True
+        )
         self.assertTrue(state.heating_failure)
         self.assertTrue(state.any_alert)
         self.assertEqual(state.active_problem_type, "heating_failure")
@@ -237,18 +250,24 @@ class TestSafetyManager(unittest.TestCase):
 
         # Later boiler recovers and room heats up
         self.clock["now"] = _B0 + timedelta(minutes=70)
-        state_cleared = self.mgr.check_safety(current_temp=21.0, target_temp=21.0, heating_active=False)
+        state_cleared = self.mgr.check_safety(
+            current_temp=21.0, target_temp=21.0, heating_active=False
+        )
         self.assertFalse(state_cleared.heating_failure)
         self.assertFalse(state_cleared.any_alert)
 
     def test_absolute_overheat_and_frost(self):
         """Check absolute temperature bounds (28°C ceiling, 5°C floor)."""
-        state_overheat = self.mgr.check_safety(current_temp=29.0, target_temp=21.0, heating_active=True)
+        state_overheat = self.mgr.check_safety(
+            current_temp=29.0, target_temp=21.0, heating_active=True
+        )
         self.assertTrue(state_overheat.overheat_active)
         self.assertEqual(state_overheat.active_problem_type, "overheat")
 
         mgr_frost = SafetyManager("Schlafzimmer")
-        state_frost = mgr_frost.check_safety(current_temp=4.0, target_temp=18.0, heating_active=False)
+        state_frost = mgr_frost.check_safety(
+            current_temp=4.0, target_temp=18.0, heating_active=False
+        )
         self.assertTrue(state_frost.frost_active)
         self.assertEqual(state_frost.active_problem_type, "frost")
 

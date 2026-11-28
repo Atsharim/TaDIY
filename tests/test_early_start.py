@@ -25,8 +25,10 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         ha_core.HomeAssistant = HomeAssistant
         sys.modules["homeassistant.core"] = ha_core
         ha.core = ha_core
@@ -133,7 +135,9 @@ class TestHeatUpModelAPI(unittest.TestCase):
             target_temp=20.0,
             target_time=target_time,
         )
-        self.assertEqual(start_time, datetime(2026, 11, 12, 7, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(
+            start_time, datetime(2026, 11, 12, 7, 0, 0, tzinfo=timezone.utc)
+        )
 
 
 if __name__ == "__main__":

@@ -36,14 +36,19 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         class Event:
             pass
+
         class Context:
             pass
+
         def callback(fn):
             return fn
+
         ha_core.HomeAssistant = HomeAssistant
         ha_core.Event = Event
         ha_core.Context = Context
@@ -53,16 +58,22 @@ def _install_stubs():
     else:
         ha_core = sys.modules["homeassistant.core"]
         if not hasattr(ha_core, "Event"):
+
             class Event:
                 pass
+
             ha_core.Event = Event
         if not hasattr(ha_core, "Context"):
+
             class Context:
                 pass
+
             ha_core.Context = Context
         if not hasattr(ha_core, "callback"):
+
             def callback(fn):
                 return fn
+
             ha_core.callback = callback
 
     if "homeassistant.util" not in sys.modules:
@@ -77,16 +88,21 @@ def _install_stubs():
 
     if "homeassistant.util.dt" not in sys.modules:
         ha_dt = types.ModuleType("homeassistant.util.dt")
+
         def utcnow() -> datetime:
             return datetime.now(timezone.utc)
+
         def now() -> datetime:
             return datetime.now(timezone.utc)
+
         def as_utc(dt: datetime) -> datetime:
             if dt.tzinfo is None:
                 return dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc)
+
         def as_local(dt: datetime) -> datetime:
             return dt
+
         ha_dt.utcnow = utcnow
         ha_dt.now = now
         ha_dt.as_utc = as_utc
@@ -96,20 +112,26 @@ def _install_stubs():
     else:
         ha_dt = sys.modules["homeassistant.util.dt"]
         if not hasattr(ha_dt, "as_utc"):
+
             def as_utc(dt: datetime) -> datetime:
                 if dt.tzinfo is None:
                     return dt.replace(tzinfo=timezone.utc)
                 return dt.astimezone(timezone.utc)
+
             ha_dt.as_utc = as_utc
         if not hasattr(ha_dt, "as_local"):
+
             def as_local(dt: datetime) -> datetime:
                 return dt
+
             ha_dt.as_local = as_local
 
     if "homeassistant.const" not in sys.modules:
         ha_const = types.ModuleType("homeassistant.const")
+
         class UnitOfTemperature:
             CELSIUS = "°C"
+
         ha_const.UnitOfTemperature = UnitOfTemperature
         ha_const.ATTR_TEMPERATURE = "temperature"
         ha_const.STATE_UNAVAILABLE = "unavailable"
@@ -119,8 +141,10 @@ def _install_stubs():
 
     if "homeassistant.config_entries" not in sys.modules:
         ha_cfg = types.ModuleType("homeassistant.config_entries")
+
         class ConfigEntry:
             entry_id = "test_entry"
+
         ha_cfg.ConfigEntry = ConfigEntry
         sys.modules["homeassistant.config_entries"] = ha_cfg
 
@@ -132,34 +156,43 @@ def _install_stubs():
 
     if "homeassistant.components.binary_sensor" not in sys.modules:
         ha_bs = types.ModuleType("homeassistant.components.binary_sensor")
+
         class BinarySensorDeviceClass:
             PROBLEM = "problem"
             WINDOW = "window"
+
         class BinarySensorEntity:
             _attr_has_entity_name = True
             _attr_device_class = None
             _attr_entity_category = None
             _attr_icon = None
+
             @property
             def device_class(self):
                 return self._attr_device_class
+
             def async_write_ha_state(self):
                 pass
+
         ha_bs.BinarySensorDeviceClass = BinarySensorDeviceClass
         ha_bs.BinarySensorEntity = BinarySensorEntity
         sys.modules["homeassistant.components.binary_sensor"] = ha_bs
 
     if "homeassistant.components.select" not in sys.modules:
         ha_sel = types.ModuleType("homeassistant.components.select")
+
         class SelectEntity:
             _attr_has_entity_name = True
+
             def __init__(self, *args, **kwargs):
                 pass
+
         class SelectEntityDescription:
             def __init__(self, key="", name="", icon=None):
                 self.key = key
                 self.name = name
                 self.icon = icon
+
         ha_sel.SelectEntity = SelectEntity
         ha_sel.SelectEntityDescription = SelectEntityDescription
         sys.modules["homeassistant.components.select"] = ha_sel
@@ -172,9 +205,11 @@ def _install_stubs():
 
     if "homeassistant.helpers.entity" not in sys.modules:
         ha_entity = types.ModuleType("homeassistant.helpers.entity")
+
         class EntityCategory:
             DIAGNOSTIC = "diagnostic"
             CONFIG = "config"
+
         ha_entity.EntityCategory = EntityCategory
         sys.modules["homeassistant.helpers.entity"] = ha_entity
 
@@ -185,16 +220,21 @@ def _install_stubs():
 
     if "homeassistant.helpers.update_coordinator" not in sys.modules:
         ha_uc = types.ModuleType("homeassistant.helpers.update_coordinator")
+
         class CoordinatorEntity:
             def __init__(self, coordinator):
                 self.coordinator = coordinator
+
             def async_write_ha_state(self):
                 pass
+
         class DataUpdateCoordinator:
-            def __init__(self, *args, **kwargs):
-                pass
+            def __init__(self, hass=None, *args, **kwargs):
+                self.hass = hass
+
         class UpdateFailed(Exception):
             pass
+
         ha_uc.CoordinatorEntity = CoordinatorEntity
         ha_uc.DataUpdateCoordinator = DataUpdateCoordinator
         ha_uc.UpdateFailed = UpdateFailed
@@ -239,26 +279,34 @@ class TestCalibrationManager(unittest.TestCase):
     def test_disabled_mode_ignores_previous_offset(self):
         """Disabled mode returns exact target regardless of prior auto-learned offset."""
         # 1. TRV learns an offset in auto mode
-        self.mgr.get_calibrated_target("climate.trv_1", target_temp=21.0, room_temp=20.0, trv_temp=24.0)
+        self.mgr.get_calibrated_target(
+            "climate.trv_1", target_temp=21.0, room_temp=20.0, trv_temp=24.0
+        )
         cal = self.mgr._calibrations["climate.trv_1"]
         self.assertEqual(cal.offset, 4.0)
 
         # 2. Disable calibration
         self.mgr.set_mode("climate.trv_1", "disabled")
-        target = self.mgr.get_calibrated_target("climate.trv_1", target_temp=21.0, room_temp=20.0, trv_temp=24.0)
+        target = self.mgr.get_calibrated_target(
+            "climate.trv_1", target_temp=21.0, room_temp=20.0, trv_temp=24.0
+        )
         self.assertEqual(target, 21.0)
 
     def test_manual_mode_applies_offset_without_sensor_temps(self):
         """Manual mode applies static offset even when room_temp or trv_temp is None."""
         self.mgr.set_manual_offset("climate.trv_1", offset=2.5)
 
-        target = self.mgr.get_calibrated_target("climate.trv_1", target_temp=20.0, room_temp=None, trv_temp=None)
+        target = self.mgr.get_calibrated_target(
+            "climate.trv_1", target_temp=20.0, room_temp=None, trv_temp=None
+        )
         self.assertEqual(target, 22.5)
 
     def test_manual_mode_clamps_at_max_temp(self):
         """Manual offset respects max_temp clamping."""
         self.mgr.set_manual_offset("climate.trv_1", offset=5.0)
-        target = self.mgr.get_calibrated_target("climate.trv_1", target_temp=28.0, max_temp=30.0)
+        target = self.mgr.get_calibrated_target(
+            "climate.trv_1", target_temp=28.0, max_temp=30.0
+        )
         self.assertEqual(target, 30.0)
 
     def test_multi_trv_independent_calibration(self):
@@ -292,14 +340,16 @@ class TestWeatherPredictor(unittest.TestCase):
         now = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
         with unittest.mock.patch("homeassistant.util.dt.utcnow", return_value=now):
             # Simulate service response with string ISO datetime
-            self.hass.services.async_call = AsyncMock(return_value={
-                "weather.forecast_home": {
-                    "forecast": [
-                        {"datetime": "2026-11-12T13:00:00", "temperature": 8.0},
-                        {"datetime": "2026-11-12T14:00:00", "temperature": 4.0},
-                    ]
+            self.hass.services.async_call = AsyncMock(
+                return_value={
+                    "weather.forecast_home": {
+                        "forecast": [
+                            {"datetime": "2026-11-12T13:00:00", "temperature": 8.0},
+                            {"datetime": "2026-11-12T14:00:00", "temperature": 4.0},
+                        ]
+                    }
                 }
-            })
+            )
             success = asyncio.run(self.predictor.async_update_forecast())
             self.assertTrue(success)
             self.assertEqual(len(self.predictor._last_forecast), 2)
@@ -308,15 +358,22 @@ class TestWeatherPredictor(unittest.TestCase):
         """Sudden temperature drop triggers preheat recommendation."""
         now = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
         with unittest.mock.patch("homeassistant.util.dt.utcnow", return_value=now):
-            self.hass.services.async_call = AsyncMock(return_value={
-                "weather.forecast_home": {
-                    "forecast": [
-                        {"datetime": "2026-11-12T13:00:00+00:00", "temperature": 2.0},  # drop of 6°C
-                    ]
+            self.hass.services.async_call = AsyncMock(
+                return_value={
+                    "weather.forecast_home": {
+                        "forecast": [
+                            {
+                                "datetime": "2026-11-12T13:00:00+00:00",
+                                "temperature": 2.0,
+                            },  # drop of 6°C
+                        ]
+                    }
                 }
-            })
+            )
             asyncio.run(self.predictor.async_update_forecast())
-            prediction = self.predictor.predict_heating_adjustment(current_outdoor_temp=8.0)
+            prediction = self.predictor.predict_heating_adjustment(
+                current_outdoor_temp=8.0
+            )
 
             self.assertEqual(prediction.predicted_event, "cold_front")
             self.assertEqual(prediction.recommendation, "preheat")
@@ -328,7 +385,9 @@ class TestRoomCoupling(unittest.TestCase):
 
     def setUp(self):
         self.mgr = RoomCouplingManager()
-        self.mgr.register_room("Living Room", adjacent_rooms=["Kitchen"], coupling_strength=0.5)
+        self.mgr.register_room(
+            "Living Room", adjacent_rooms=["Kitchen"], coupling_strength=0.5
+        )
 
     def test_cold_unheated_room_does_not_heat_neighbors(self):
         """When is_heating is False, room must not be marked as actively heating even if colder than target."""
@@ -376,7 +435,9 @@ class TestValveProtection(unittest.TestCase):
         """Valve protection cycles through opening -> closing -> done."""
         start_time = datetime(2026, 11, 12, 10, 0, 0, tzinfo=timezone.utc)
 
-        with unittest.mock.patch("homeassistant.util.dt.utcnow", return_value=start_time):
+        with unittest.mock.patch(
+            "homeassistant.util.dt.utcnow", return_value=start_time
+        ):
             open_temp = self.mgr.start_cycle()
             self.assertEqual(open_temp, 30.0)
             self.assertTrue(self.mgr.state.cycling_active)
@@ -386,13 +447,19 @@ class TestValveProtection(unittest.TestCase):
             self.assertEqual(temp, 30.0)
 
         # 130s elapsed -> closing phase
-        with unittest.mock.patch("homeassistant.util.dt.utcnow", return_value=start_time + timedelta(seconds=130)):
+        with unittest.mock.patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=start_time + timedelta(seconds=130),
+        ):
             phase, temp = self.mgr.update_cycle()
             self.assertEqual(phase, "closing")
             self.assertEqual(temp, 5.0)
 
         # 250s elapsed -> done
-        with unittest.mock.patch("homeassistant.util.dt.utcnow", return_value=start_time + timedelta(seconds=250)):
+        with unittest.mock.patch(
+            "homeassistant.util.dt.utcnow",
+            return_value=start_time + timedelta(seconds=250),
+        ):
             phase, temp = self.mgr.update_cycle()
             self.assertEqual(phase, "done")
             self.assertIsNone(temp)
@@ -467,12 +534,14 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_room_coordinator_hub_setter(self):
         """Verify room coordinator hub_coordinator has setter to prevent crash."""
         from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+
         prop = getattr(TaDIYRoomCoordinator, "hub_coordinator")
         self.assertIsNotNone(prop.fset, "hub_coordinator must have a setter")
 
     def test_boiler_binary_sensor_active(self):
         """Test boiler binary sensor reports on when boiler >= 45°C."""
         from custom_components.tadiy.binary_sensor import TaDIYHubBoilerBinarySensor
+
         coordinator = MagicMock()
         coordinator.data = {
             "boiler_active": True,
@@ -492,6 +561,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_boiler_binary_sensor_inactive(self):
         """Test boiler binary sensor reports off when boiler < 45°C."""
         from custom_components.tadiy.binary_sensor import TaDIYHubBoilerBinarySensor
+
         coordinator = MagicMock()
         coordinator.data = {
             "boiler_active": False,
@@ -507,6 +577,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_hub_coordinator_init_attributes(self):
         """Test TaDIYHubCoordinator initializes without AttributeError."""
         from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+
         hass = MagicMock()
         hass.states = MagicMock()
         entry = MagicMock()
@@ -521,6 +592,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_room_config_min_max_temp_properties(self):
         """Test RoomConfig min_temp and max_temp properties exist and return floats."""
         from custom_components.tadiy.core.room import RoomConfig
+
         cfg = RoomConfig(
             name="Test Room",
             trv_entity_ids=["climate.trv1"],
@@ -535,6 +607,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
         """Test TaDIYHubCoordinator handles mappingproxy config_data safely."""
         from types import MappingProxyType
         from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+
         hass = MagicMock()
         entry = MagicMock()
         entry.entry_id = "hub_proxy"
@@ -547,6 +620,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_location_manager_person_entities_property(self):
         """Test LocationManager person_entities getter and setter alias."""
         from custom_components.tadiy.core.location import LocationManager
+
         hass = MagicMock()
         lm = LocationManager(hass, ["person.micha"])
         self.assertEqual(lm.person_entities, ["person.micha"])
@@ -557,13 +631,18 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
     def test_services_yaml_selectors_valid(self):
         """Test services.yaml parses cleanly and every select selector defines 'options'."""
         import os
+
         try:
             import yaml
         except ImportError:
             self.skipTest("PyYAML not installed in test environment")
 
         yaml_path = os.path.join(
-            os.path.dirname(__file__), "..", "custom_components", "tadiy", "services.yaml"
+            os.path.dirname(__file__),
+            "..",
+            "custom_components",
+            "tadiy",
+            "services.yaml",
         )
         self.assertTrue(os.path.exists(yaml_path))
         with open(yaml_path, "r", encoding="utf-8") as f:
@@ -597,6 +676,7 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
             CONF_BOILER_MIN_RUN_TIME,
             CONF_CYCLE_LOCK_ON_SETPOINT_DROP,
         )
+
         coord = MagicMock()
         coord.config_data = {
             CONF_BOILER_MIN_RUN_TIME: 450,
@@ -663,6 +743,150 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
         self.assertEqual(last_cmd["hvac_mode"], "heat")
         self.assertEqual(last_cmd["temperature"], 21.0)
 
+    def test_homeoffice_stale_startup_resets_to_normal(self):
+        """When hub starts up with homeoffice from an earlier day or without start date, it resets to normal."""
+        from datetime import date
+        from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+        import homeassistant.util.dt as dt_util
+
+        hass = MagicMock()
+        entry = MagicMock()
+        entry.entry_id = "test_entry"
+        entry.data = {}
+        entry.options = {
+            "homeoffice_single_day": "feierabend",
+            "homeoffice_end_hour": 17,
+        }
+
+        coord = TaDIYHubCoordinator(hass, entry, {})
+        coord.schedule_store = MagicMock()
+        coord.schedule_store.async_load = AsyncMock(
+            return_value={
+                "hub": {
+                    "current_mode": "homeoffice",
+                    "homeoffice_started_date": "2026-11-20",  # Earlier date
+                    "homeoffice_started_time": "2026-11-20T08:00:00",
+                }
+            }
+        )
+        coord.async_save_schedules = AsyncMock()
+
+        asyncio.run(coord.async_load_schedules())
+
+        self.assertEqual(coord.hub_mode, "normal")
+        self.assertIsNone(coord._homeoffice_started_date)
+        hass.async_create_task.assert_called()
+        hass.async_create_task.call_args.args[0].close()
+
+    def test_homeoffice_tomorrow_activates_only_on_the_planned_day(self):
+        from datetime import date
+        from unittest.mock import patch
+        from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+
+        for day, expected_mode in ((12, "normal"), (13, "homeoffice"), (14, "normal")):
+            with self.subTest(day=day):
+                hass = MagicMock()
+                entry = MagicMock()
+                entry.entry_id = "test_hub"
+                entry.data = {}
+                entry.options = {}
+                coord = TaDIYHubCoordinator(hass, entry, {})
+                coord._homeoffice_tomorrow = True
+                coord._homeoffice_tomorrow_set_date = date(2026, 11, 12)
+                coord.async_save_schedules = AsyncMock()
+                coord._update_weather_forecast = AsyncMock()
+                coord.async_update_listeners = MagicMock()
+                coord._clear_all_room_overrides = MagicMock()
+                with patch(
+                    "custom_components.tadiy.coordinator.dt_util.now",
+                    return_value=datetime(2026, 11, day, 8, tzinfo=timezone.utc),
+                ):
+                    asyncio.run(coord._async_update_data())
+                self.assertEqual(coord.hub_mode, expected_mode)
+                self.assertEqual(coord._homeoffice_tomorrow, day == 12)
+                self.assertEqual(coord.async_save_schedules.await_count, int(day != 12))
+
+    def test_room_refresh_accepts_timed_and_permanent_manual_overrides(self):
+        from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+        from custom_components.tadiy.core.override import OverrideRecord
+        import homeassistant.util.dt as dt_util
+
+        hass = MagicMock()
+        hass.states.get.return_value = None
+        hass.async_create_task.side_effect = lambda coroutine: coroutine.close()
+        entry = MagicMock()
+        entry.entry_id = "test_room"
+        entry.data = {}
+        entry.options = {}
+        room_data = {
+            "name": "Esszimmer",
+            "trv_entities": ["climate.esszimmer"],
+            "main_temp_sensor": "sensor.esszimmer",
+        }
+        coord = TaDIYRoomCoordinator(hass, entry, room_data)
+        coord.get_hub_mode = MagicMock(return_value="normal")
+        coord.get_scheduled_target = MagicMock(return_value=22.0)
+        coord.sensor_manager.get_fused_temperature = MagicMock(return_value=22.0)
+        coord.valve_protection.should_cycle_now = MagicMock(return_value=False)
+        coord.trv_manager.apply_target = AsyncMock()
+
+        now = dt_util.utcnow()
+        expiry = now + timedelta(hours=1)
+        for until, expected in (
+            (expiry, f"bis {dt_util.as_local(expiry):%H:%M}"),
+            (None, "dauerhaft"),
+        ):
+            with self.subTest(until=until):
+                record = OverrideRecord(
+                    "climate.esszimmer", now, 22.0, 20.0, "manual", until
+                )
+                coord.override_manager.get_active_override = MagicMock(
+                    return_value=record
+                )
+
+                data = asyncio.run(coord._async_update_data())
+
+                self.assertTrue(data.override_active)
+                self.assertEqual(data.target_temperature, 20.0)
+                self.assertIn(expected, data.target_source)
+
+    def test_get_scheduled_target_does_not_reduce_target_by_overshoot(self):
+        """Overshoot compensation must not reduce the room target temperature (Sollwert)."""
+        from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+        from custom_components.tadiy.core.room import RoomConfig
+        from custom_components.tadiy.core.overshoot import OvershootManager
+
+        hass = MagicMock()
+        hass.async_create_task.side_effect = lambda coroutine: coroutine.close()
+        entry = MagicMock()
+        entry.entry_id = "test_room"
+        entry.data = {}
+        entry.options = {}
+
+        room_data = {
+            "name": "Kueche",
+            "room_name": "Kueche",
+            "trv_entities": ["climate.kueche_trv"],
+            "main_temp_sensor": "sensor.kueche_temp",
+            "target_temp_step": 0.5,
+        }
+
+        coord = TaDIYRoomCoordinator(hass, entry, room_data)
+        coord.hub_coordinator = None
+        coord.schedule_engine = MagicMock()
+        coord.schedule_engine.get_target_temperature.return_value = 21.0
+        coord.get_hub_mode = MagicMock(return_value="normal")
+        coord.get_hub_settings = MagicMock(return_value={})
+
+        # Add overshoot manager with high compensation
+        coord.overshoot_manager = OvershootManager()
+        model = coord.overshoot_manager.get_or_create_model("Kueche")
+        model.sample_count = 10
+        model.compensation = 0.5
+
+        # get_scheduled_target must return pure 21.0, not 20.5!
+        target = coord.get_scheduled_target()
+        self.assertEqual(target, 21.0)
 
 
 if __name__ == "__main__":

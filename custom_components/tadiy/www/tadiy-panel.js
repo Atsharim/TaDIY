@@ -163,11 +163,20 @@ class TaDiyPanel extends HTMLElement {
         const lowBatteryDevices = batterySensor?.attributes?.low_battery_devices || [];
         const deviceDetails = batterySensor?.attributes?.device_details || [];
 
+        const rawRoom = entity.attributes.room_name;
+        const rawFriendly = entity.attributes.friendly_name;
+        const resolvedName = (rawRoom && rawRoom !== 'Raumregler')
+          ? rawRoom
+          : ((rawFriendly && rawFriendly !== 'Raumregler')
+              ? rawFriendly
+              : entity.entity_id.replace('climate.', '').replace(/^ta_/, '').replace(/_/g, ' '));
+
         return {
           entity_id: entity.entity_id,
           entry_id: entity.attributes.entry_id || null,
           trv_entities: entity.attributes.trv_entities || [],
-          name: entity.attributes.friendly_name || entity.entity_id,
+          name: resolvedName,
+          room_name: resolvedName,
           away_temperature: entity.attributes.away_temperature !== undefined ? entity.attributes.away_temperature : 15.0,
           tolerance: entity.attributes.tolerance !== undefined ? entity.attributes.tolerance : 0.5,
           early_start_max_minutes: entity.attributes.early_start_max_minutes !== undefined ? entity.attributes.early_start_max_minutes : 120,

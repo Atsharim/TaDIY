@@ -26,8 +26,10 @@ def _install_stubs():
 
     if "homeassistant.core" not in sys.modules:
         ha_core = types.ModuleType("homeassistant.core")
+
         class HomeAssistant:
             pass
+
         ha_core.HomeAssistant = HomeAssistant
         sys.modules["homeassistant.core"] = ha_core
         ha.core = ha_core
@@ -88,7 +90,9 @@ class TestOvershootLearning(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 11, 12, 10, 0, 0, tzinfo=timezone.utc)
         self.clock = {"now": self.now}
-        self.patcher = patch.object(dt_util, "utcnow", side_effect=lambda: self.clock["now"])
+        self.patcher = patch.object(
+            dt_util, "utcnow", side_effect=lambda: self.clock["now"]
+        )
         self.patcher.start()
 
     def tearDown(self):
