@@ -137,11 +137,13 @@ class TaDIYRoomWindowBinarySensor(CoordinatorEntity, BinarySensorEntity):
                 ws.timeout_ends_at.isoformat() if ws.timeout_ends_at else None
             ),
             "reason": ws.reason,
-            "detection_method": (
+            "detection_method": ws.detection_method
+            or (
                 "contact_sensor"
-                if getattr(self.coordinator.room_config, "window_sensor_ids", None)
+                if self.coordinator.room_config.window_sensor_ids
                 else "temperature_drop"
             ),
+            "entry_id": self._attr_unique_id.removesuffix("_window"),
             "room_name": self.coordinator.room_config.name,
         }
 

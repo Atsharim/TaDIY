@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -179,6 +181,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         self.frost_protection_temp = DEFAULT_FROST_PROTECTION_TEMP
         self.off_temperature = config_data.get("off_temperature", 17.0)
         self._hub_mode_set_at: datetime | None = None  # Race condition guard
+        self.mode_changed_at: datetime | None = None
 
         # Custom modes: Start with defaults, load additional from config
         self.custom_modes = list(DEFAULT_HUB_MODES)
@@ -235,6 +238,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             )
         )
         self.global_offset_until: datetime | None = None
+        self._global_offset_room_until: dict[str, datetime] = {}
 
         # Window neighbor & house setback
         self.window_neighbor_setback_enabled: bool = bool(
@@ -380,17 +384,24 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             # Update weather forecast periodically (every 30 min)
             await self._update_weather_forecast()
 
-            # Auto-reset global quick offset if duration expired
-            if (
-                self.global_offset_until
-                and dt_util.utcnow() >= self.global_offset_until
-            ):
-                _LOGGER.info(
-                    "TaDIY: Global offset (%.1f°C) duration expired, resetting to 0.0°C",
-                    self.global_offset_temp,
+            if self.global_offset_temp and (
+                (
+                    self.global_offset_mode == "duration"
+                    and self.global_offset_until is not None
+                    and dt_util.utcnow() >= self.global_offset_until
                 )
+                or (
+                    self.global_offset_mode == "next_block"
+                    and not any(
+                        boundary > dt_util.utcnow()
+                        for boundary in self._global_offset_room_until.values()
+                    )
+                )
+            ):
                 self.global_offset_temp = 0.0
                 self.global_offset_until = None
+                self._global_offset_room_until.clear()
+                await self.async_save_schedules()
                 self._notify_rooms_global_offset()
 
             # Build data dict
@@ -514,27 +525,29 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 self.person_entities = list(
                     self.config_data.get(CONF_PERSON_ENTITIES) or []
                 )
-            if CONF_BOILER_TEMP_SENSOR in self.config_data:
-                self.boiler_temp_sensor = (
-                    self.config_data.get(CONF_BOILER_TEMP_SENSOR) or None
-                )
-            if CONF_DHW_TEMP_SENSOR in self.config_data:
-                self.dhw_temp_sensor = (
-                    self.config_data.get(CONF_DHW_TEMP_SENSOR) or None
-                )
+            self.boiler_temp_sensor = (
+                self.config_data.get(CONF_BOILER_TEMP_SENSOR) or None
+            )
+            self.dhw_temp_sensor = self.config_data.get(CONF_DHW_TEMP_SENSOR) or None
             if CONF_GLOBAL_OFFSET_STEP in self.config_data:
                 self.global_offset_step = float(
                     self.config_data.get(
                         CONF_GLOBAL_OFFSET_STEP, DEFAULT_GLOBAL_OFFSET_STEP
                     )
                 )
-            if CONF_GLOBAL_OFFSET_MODE in self.config_data:
+            if (
+                not self.global_offset_temp
+                and CONF_GLOBAL_OFFSET_MODE in self.config_data
+            ):
                 self.global_offset_mode = str(
                     self.config_data.get(
                         CONF_GLOBAL_OFFSET_MODE, DEFAULT_GLOBAL_OFFSET_MODE
                     )
                 )
-            if CONF_GLOBAL_OFFSET_DURATION_HOURS in self.config_data:
+            if (
+                not self.global_offset_temp
+                and CONF_GLOBAL_OFFSET_DURATION_HOURS in self.config_data
+            ):
                 self.global_offset_duration_hours = float(
                     self.config_data.get(
                         CONF_GLOBAL_OFFSET_DURATION_HOURS,
@@ -826,6 +839,44 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 DEFAULT_FROST_PROTECTION_TEMP,
             )
 
+            offset = hub_data.get("global_offset")
+            if isinstance(offset, dict):
+                try:
+                    now = dt_util.utcnow()
+                    mode = offset["mode"]
+                    until = self._stored_utc_datetime(offset.get("until"))
+                    room_until = {
+                        key: boundary
+                        for key, value in offset.get("room_until", {}).items()
+                        if (boundary := self._stored_utc_datetime(value))
+                        and boundary > now
+                    }
+                    if (mode == "duration" and until and until > now) or (
+                        mode == "next_block" and room_until
+                    ):
+                        value = float(offset["temperature"])
+                        duration = float(offset["duration_hours"])
+                        if (
+                            not math.isfinite(value)
+                            or not math.isfinite(duration)
+                            or duration <= 0
+                        ):
+                            raise ValueError("invalid saved offset")
+                        self.global_offset_temp = value
+                        self.global_offset_mode = mode
+                        self.global_offset_duration_hours = duration
+                        self.global_offset_until = until
+                        self._global_offset_room_until = room_until
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    _LOGGER.warning("Ignoring invalid saved TaDIY global offset")
+
+            try:
+                self.mode_changed_at = self._stored_utc_datetime(
+                    hub_data.get("mode_changed_at")
+                )
+            except (ValueError, TypeError):
+                self.mode_changed_at = None
+
             # Restore homeoffice tracking
             started_date_str = hub_data.get("homeoffice_started_date")
             try:
@@ -837,11 +888,13 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
 
             started_time_str = hub_data.get("homeoffice_started_time")
             try:
-                self._homeoffice_started_time = (
-                    datetime.fromisoformat(started_time_str)
-                    if started_time_str
-                    else None
+                self._homeoffice_started_time = self._stored_utc_datetime(
+                    started_time_str
                 )
+                if self._homeoffice_started_time:
+                    self._homeoffice_started_time = dt_util.as_local(
+                        self._homeoffice_started_time
+                    )
             except (ValueError, TypeError):
                 self._homeoffice_started_time = None
 
@@ -871,6 +924,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                             today,
                         )
                         self.hub_mode = HUB_MODE_NORMAL
+                        self.mode_changed_at = dt_util.utcnow()
                         self._homeoffice_started_date = None
                         self._homeoffice_started_time = None
                         self.hass.async_create_task(self.async_save_schedules())
@@ -894,7 +948,16 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.error("Failed to load schedules: %s", err)
 
-    async def async_save_schedules(self) -> None:
+    @staticmethod
+    def _stored_utc_datetime(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            return None
+        return dt_util.as_utc(parsed)
+
+    async def async_save_schedules(self, *, raise_on_error: bool = False) -> None:
         """Save schedule data to storage."""
         _LOGGER.debug("Saving schedules for TaDIY Hub")
 
@@ -902,8 +965,27 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             data = {
                 "hub": {
                     "current_mode": self.hub_mode,
+                    "mode_changed_at": (
+                        self.mode_changed_at.isoformat()
+                        if self.mode_changed_at
+                        else None
+                    ),
                     "frost_protection_temp": self.frost_protection_temp,
-                    "custom_modes": self.custom_modes,
+                    "custom_modes": list(self.custom_modes),
+                    "global_offset": {
+                        "temperature": self.global_offset_temp,
+                        "mode": self.global_offset_mode,
+                        "duration_hours": self.global_offset_duration_hours,
+                        "until": (
+                            self.global_offset_until.isoformat()
+                            if self.global_offset_until
+                            else None
+                        ),
+                        "room_until": {
+                            key: value.isoformat()
+                            for key, value in self._global_offset_room_until.items()
+                        },
+                    },
                     "homeoffice_started_date": (
                         self._homeoffice_started_date.isoformat()
                         if self._homeoffice_started_date
@@ -928,6 +1010,8 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             _LOGGER.info("Schedules saved successfully")
         except Exception as err:
             _LOGGER.error("Failed to save schedules: %s", err)
+            if raise_on_error:
+                raise
 
     async def async_load_learning_data(self) -> None:
         """Load learning data from storage."""
@@ -1010,20 +1094,21 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
 
             # Clear all room overrides on mode change
             if old_mode != mode:
+                self.mode_changed_at = self._hub_mode_set_at
                 self._clear_all_room_overrides()
         else:
             _LOGGER.warning(
                 "Invalid hub mode: %s (available: %s)", mode, self.custom_modes
             )
 
-    def set_homeoffice_tomorrow(self, enabled: bool = True) -> None:
+    async def async_set_homeoffice_tomorrow(self, enabled: bool = True) -> None:
         """Schedule or cancel single-day homeoffice for tomorrow."""
         self._homeoffice_tomorrow = bool(enabled)
         self._homeoffice_tomorrow_set_date = dt_util.now().date() if enabled else None
         if isinstance(self.data, dict):
             self.data["homeoffice_tomorrow"] = self._homeoffice_tomorrow
+        await self.async_save_schedules(raise_on_error=True)
         self.async_update_listeners()
-        self.hass.async_create_task(self.async_save_schedules())
         _LOGGER.info(
             "TaDIY: Scheduled Homeoffice for tomorrow set to: %s",
             self._homeoffice_tomorrow,
@@ -1036,7 +1121,19 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         duration_hours: float | None = None,
     ) -> None:
         """Set or reset global quick offset (±X°C) across all rooms."""
-        self.global_offset_temp = round(float(offset), 1)
+        new_mode = mode or self.global_offset_mode
+        duration = (
+            float(duration_hours)
+            if duration_hours is not None
+            else self.global_offset_duration_hours
+        )
+        value = round(float(offset), 1)
+        if new_mode not in ("duration", "next_block"):
+            raise ValueError("Invalid global offset mode")
+        if not math.isfinite(value) or not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Invalid global offset or duration")
+        self.global_offset_temp = value
+        self._global_offset_room_until.clear()
         if mode:
             self.global_offset_mode = mode
         if duration_hours is not None:
@@ -1060,7 +1157,32 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 self.global_offset_until,
             )
 
+        if value and self.global_offset_mode == "next_block":
+            now = dt_util.now()
+            for item in self.hass.data.get(DOMAIN, {}).values():
+                if isinstance(item, dict) and item.get("type") == "room":
+                    room = item["coordinator"]
+                    friday_hour, homeoffice_hour = room.get_schedule_transition_hours()
+                    next_change = room.schedule_engine.get_next_schedule_change(
+                        room.room_config.name,
+                        self.hub_mode,
+                        now,
+                        friday_weekend_start_hour=friday_hour,
+                        homeoffice_end_hour=homeoffice_hour,
+                    )
+                    if next_change:
+                        self._global_offset_room_until[room.entry_id] = dt_util.as_utc(
+                            next_change[0]
+                        )
+            if not self._global_offset_room_until:
+                self.global_offset_temp = 0.0
+
+        await self.async_save_schedules(raise_on_error=True)
         if isinstance(self.data, dict):
+            self.data["global_offset_mode"] = self.global_offset_mode
+            self.data["global_offset_duration_hours"] = (
+                self.global_offset_duration_hours
+            )
             self.data["global_offset_temp"] = self.global_offset_temp
             self.data["global_offset_until"] = (
                 self.global_offset_until.isoformat()
@@ -1073,15 +1195,22 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
 
     def _notify_rooms_global_offset(self) -> None:
         """Trigger update on all room coordinators for global offset change."""
-        from . import DOMAIN
-
         for entry_id, entry_data in self.hass.data.get(DOMAIN, {}).items():
             if isinstance(entry_data, dict) and entry_data.get("type") == "room":
                 coord = entry_data.get("coordinator")
-                if coord and hasattr(coord, "on_global_offset_changed"):
-                    coord.on_global_offset_changed(self.global_offset_temp)
-                elif coord and hasattr(coord, "async_request_refresh"):
+                if coord and hasattr(coord, "async_request_refresh"):
                     self.hass.async_create_task(coord.async_request_refresh())
+
+    def get_room_global_offset(self, entry_id: str) -> float:
+        """Return the boost only while its original deadline is in the future."""
+        boundary = (
+            self.global_offset_until
+            if self.global_offset_mode == "duration"
+            else self._global_offset_room_until.get(entry_id)
+        )
+        return (
+            self.global_offset_temp if boundary and boundary > dt_util.utcnow() else 0.0
+        )
 
     def is_any_window_open(self) -> bool:
         """Return True if any room in the house has an open window."""
@@ -1251,20 +1380,22 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         except Exception as err:
             _LOGGER.warning("Failed to load location state: %s", err)
 
-    async def async_save_location_data(self) -> None:
+    async def async_save_location_data(self, *, raise_on_error: bool = False) -> None:
         """Persist location override state."""
         try:
             if self.location_manager:
                 await self.location_store.async_save(self.location_manager.to_dict())
         except Exception as err:
             _LOGGER.warning("Failed to save location state: %s", err)
+            if raise_on_error:
+                raise
 
-    def set_location_override(
+    async def async_set_location_override(
         self, override: bool | None, immediate: bool = True
     ) -> None:
         """Set manual location override and refresh all rooms."""
         self.location_manager.set_manual_override(override, immediate=immediate)
-        self.hass.async_create_task(self.async_save_location_data())
+        await self.async_save_location_data(raise_on_error=True)
         self.async_update_listeners()
 
         from .const import DOMAIN
@@ -1408,8 +1539,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             STORAGE_VERSION,
             f"tadiy_heat_model_{entry_id}",
         )
-        # Load heat model from storage on startup
-        self.hass.async_create_task(self.async_load_heat_model())
 
         # Thermal Mass Model for cooling rate learning
         from .core.thermal_mass import ThermalMassModel
@@ -1427,6 +1556,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self.pid_autotuner = PIDAutoTuner(room_name=self.room_config.name)
 
         self.schedule_engine = ScheduleEngine(debug_callback=self._debug_callback)
+        self.schedule_update_lock = asyncio.Lock()
         self.schedule_store = Store(
             hass,
             STORAGE_VERSION_SCHEDULES,
@@ -1494,8 +1624,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             f"tadiy_heating_stats_{entry_id}",
         )
         self.heating_stats: dict[str, Any] = {}
-        # Load heating stats from storage on startup
-        self.hass.async_create_task(self.async_load_heating_stats())
 
         self.savings_stats_store = Store(
             hass,
@@ -1503,8 +1631,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             f"tadiy_savings_stats_{entry_id}",
         )
         self.savings_stats: dict[str, Any] = {}
-        # Load savings stats from storage on startup
-        self.hass.async_create_task(self.async_load_savings_stats())
 
         self.sensor_manager = SensorManager(self)
         self.trv_manager = TrvManager(self)
@@ -1522,6 +1648,8 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self._commanded_target: float | None = None
         self._commanded_hvac_mode: str = "heat"
         self._manual_room_off: bool = False
+        self.manual_hold_target: float | None = None
+        self._next_calibration_checkpoint: datetime | None = None
 
         # Change detection: skip heavy work when nothing changed
         self._last_final_target: float | None = None
@@ -1535,8 +1663,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self._schedule_change_at: datetime | None = None
 
         # Global quick offset state for this room
-        self._room_global_offset_active: bool = False
-        self._room_global_offset_block: str | None = None
         self._neighbor_window_open: bool = False
         self._house_window_open: bool = False
 
@@ -1929,15 +2055,31 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
     async def async_load_overrides(self) -> None:
         """Load override data from storage."""
         data = await self.override_store.async_load()
-        if not data:
+        if not isinstance(data, dict) or not data:
             _LOGGER.info("No override data found for room: %s", self.room_config.name)
             return
 
         try:
+            self._manual_room_off = data.get("manual_room_off") is True
+            hold = data.get("manual_hold_target")
+            if isinstance(hold, (int, float)) and MIN_TEMP <= hold <= MAX_TEMP:
+                self.manual_hold_target = hold
             self.override_manager = OverrideManager.from_dict(
-                data, debug_callback=self._debug_callback
+                {
+                    key: value
+                    for key, value in data.items()
+                    if key not in ("manual_room_off", "manual_hold_target")
+                },
+                debug_callback=self._debug_callback,
             )
-            # Clear any expired overrides from storage
+            hub = self.hub_coordinator
+            changed_at = hub.mode_changed_at if hub else None
+            if changed_at:
+                for entity_id, override in list(
+                    self.override_manager._overrides.items()
+                ):
+                    if dt_util.as_utc(override.started_at) < changed_at:
+                        self.override_manager.clear_override(entity_id)
             self.override_manager.check_expired_overrides()
             _LOGGER.debug("Loaded overrides for room: %s", self.room_config.name)
         except (ValueError, KeyError) as err:
@@ -1945,16 +2087,20 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 "Failed to load overrides for %s: %s", self.room_config.name, err
             )
 
-    async def async_save_overrides(self) -> None:
+    async def async_save_overrides(self, *, raise_on_error: bool = False) -> None:
         """Save override data to storage."""
         try:
             data = self.override_manager.to_dict()
+            data["manual_room_off"] = self._manual_room_off
+            data["manual_hold_target"] = self.manual_hold_target
             await self.override_store.async_save(data)
             _LOGGER.debug("Saved overrides for room: %s", self.room_config.name)
         except Exception as err:
             _LOGGER.error(
                 "Failed to save overrides for %s: %s", self.room_config.name, err
             )
+            if raise_on_error:
+                raise
 
     async def async_load_thermal_mass(self) -> None:
         """Load thermal mass model from storage."""
@@ -2261,17 +2407,18 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
 
     async def async_save_schedules(self) -> None:
         """Save room schedules to storage."""
-        try:
-            if self.room_config.name in self.schedule_engine._room_schedules:
-                room_schedule = self.schedule_engine._room_schedules[
-                    self.room_config.name
-                ]
-                await self.schedule_store.async_save(room_schedule.to_dict())
-                _LOGGER.debug("Saved schedule for room: %s", self.room_config.name)
-        except Exception as err:
-            _LOGGER.error(
-                "Failed to save schedule for %s: %s", self.room_config.name, err
-            )
+        async with self.schedule_update_lock:
+            try:
+                if self.room_config.name in self.schedule_engine._room_schedules:
+                    room_schedule = self.schedule_engine._room_schedules[
+                        self.room_config.name
+                    ]
+                    await self.schedule_store.async_save(room_schedule.to_dict())
+                    _LOGGER.debug("Saved schedule for room: %s", self.room_config.name)
+            except Exception as err:
+                _LOGGER.error(
+                    "Failed to save schedule for %s: %s", self.room_config.name, err
+                )
 
     def get_hub_settings(self) -> dict[str, Any]:
         """Get hub global settings."""
@@ -2287,23 +2434,11 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             return self.hub_coordinator.get_hub_mode()
         return "normal"
 
-    def on_global_offset_changed(self, offset: float) -> None:
-        """Handle global offset change from hub."""
-        if offset != 0.0:
-            self._room_global_offset_active = True
-            current_block = self.schedule_engine.get_current_block(
-                self.room_config.name, self.get_hub_mode()
-            )
-            self._room_global_offset_block = (
-                f"{current_block.start_time}-{current_block.temperature}"
-                if current_block
-                else None
-            )
-        else:
-            self._room_global_offset_active = False
-            self._room_global_offset_block = None
+    def is_manual_room_off(self) -> bool:
+        return self._manual_room_off
 
-        self.hass.async_create_task(self.async_request_refresh())
+    def set_manual_room_off(self, enabled: bool) -> None:
+        self._manual_room_off = enabled
 
     def get_early_start_offset(self) -> int:
         """
@@ -2360,10 +2495,8 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             return self.current_room_data.current_temperature
         return getattr(self, "_last_fused_temp", None)
 
-    def get_scheduled_target(self) -> float | None:
-        """Get scheduled target temperature for this room (with optional heating curve and weather prediction)."""
-        mode = self.get_hub_mode()
-
+    def get_schedule_transition_hours(self) -> tuple[int, int]:
+        """Return the configured Friday and Homeoffice switch times."""
         # Read friday_weekend_start_hour and homeoffice_end_hour from hub global settings
         friday_weekend_start_hour = DEFAULT_FRIDAY_WEEKEND_START_HOUR
         homeoffice_end_hour = DEFAULT_HOMEOFFICE_END_HOUR
@@ -2374,6 +2507,16 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             homeoffice_end_hour = self.hub_coordinator.global_settings.get(
                 CONF_HOMEOFFICE_END_HOUR, DEFAULT_HOMEOFFICE_END_HOUR
             )
+
+        return friday_weekend_start_hour, homeoffice_end_hour
+
+    def get_scheduled_target(self) -> float | None:
+        """Get scheduled target temperature for this room (with optional heating curve and weather prediction)."""
+        mode = self.get_hub_mode()
+
+        friday_weekend_start_hour, homeoffice_end_hour = (
+            self.get_schedule_transition_hours()
+        )
 
         base_target = self.schedule_engine.get_target_temperature(
             self.room_config.name,
@@ -2414,26 +2557,6 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             self._last_scheduled_target = base_target
 
         hub_settings = self.get_hub_settings()
-
-        # Apply Away mode gradual reduction if enabled and active (Hub setting takes effect across all rooms)
-        if (
-            base_target is not None
-            and mode not in ("manual", "off")
-            and self.hub_coordinator
-            and self.hub_coordinator.is_away_mode_active()
-        ):
-            away_temp = self.feature_settings.get(
-                CONF_AWAY_TEMPERATURE,
-                DEFAULT_AWAY_TEMPERATURE,
-            )
-            base_target = self.hub_coordinator.location_manager.get_gradual_away_target(
-                base_target, away_temp
-            )
-            self.debug(
-                "rooms",
-                "Away mode active: target reduced to %.1f°C",
-                base_target,
-            )
 
         # Apply Early Start pre-heating if enabled
         use_early_start = hub_settings.get(
@@ -2534,6 +2657,13 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 )
                 base_target = adjusted
 
+        window_setback_enabled = self.hub_coordinator and getattr(
+            self.hub_coordinator, "window_neighbor_setback_enabled", True
+        )
+        house_window_open = (
+            window_setback_enabled and self.hub_coordinator.is_any_window_open()
+        )
+
         # Apply room coupling adjustment if enabled (Phase 3.2)
         if (
             base_target is not None
@@ -2546,6 +2676,8 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                     self.room_config.name
                 )
             )
+            if house_window_open:
+                coupling_adjustment = min(0.0, coupling_adjustment)
             if abs(coupling_adjustment) > 0.05:  # Only apply meaningful adjustments
                 adjusted = base_target + coupling_adjustment
                 self.debug(
@@ -2563,7 +2695,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         if (
             base_target is not None
             and self.hub_coordinator
-            and getattr(self.hub_coordinator, "window_neighbor_setback_enabled", True)
+            and window_setback_enabled
             and not self.is_window_open
         ):
             neighbor_open = False
@@ -2581,7 +2713,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                         "min_temp",
                         getattr(self.room_config, "trv_min_temp", MIN_TEMP),
                     )
-                    adjusted = max(min_limit, base_target - delta)
+                    adjusted = min(base_target, max(min_limit, base_target - delta))
                     self.debug(
                         "rooms",
                         "Neighbor window open: reducing target by %.1f°C (base=%.1f°C -> %.1f°C)",
@@ -2591,82 +2723,32 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                     )
                     base_target = adjusted
 
-            if not neighbor_open and not self.room_config.adjacent_rooms:
-                if self.hub_coordinator.is_any_window_open():
-                    self._house_window_open = True
-                    delta = getattr(
-                        self.hub_coordinator, "window_house_setback_delta", 1.0
-                    )
-                    min_limit = getattr(
-                        self.room_config,
-                        "min_temp",
-                        getattr(self.room_config, "trv_min_temp", MIN_TEMP),
-                    )
-                    adjusted = max(min_limit, base_target - delta)
-                    self.debug(
-                        "rooms",
-                        "House-wide window open: reducing target by %.1f°C (base=%.1f°C -> %.1f°C)",
-                        delta,
-                        base_target,
-                        adjusted,
-                    )
-                    base_target = adjusted
-
-        # Apply global quick offset (Punkt 3 & 3.5)
-        if (
-            base_target is not None
-            and self.hub_coordinator
-            and getattr(self.hub_coordinator, "global_offset_temp", 0.0) != 0.0
-            and self._room_global_offset_active
-        ):
-            # If mode is next_block, check if room has changed schedule blocks since activation
-            current_block = self.schedule_engine.get_current_block(
-                self.room_config.name, self.get_hub_mode()
-            )
-            curr_block_str = (
-                f"{current_block.start_time}-{current_block.temperature}"
-                if current_block
-                else None
-            )
-            if (
-                self.hub_coordinator.global_offset_mode == "next_block"
-                and self._room_global_offset_block
-                and curr_block_str != self._room_global_offset_block
-            ):
-                # Schedule block has changed: this room's offset expires
-                self._room_global_offset_active = False
-                self._room_global_offset_block = None
-                self.debug(
-                    "rooms",
-                    "Schedule block changed: global quick offset expired for room %s",
-                    self.room_config.name,
-                )
-            else:
-                offset_val = self.hub_coordinator.global_offset_temp
+            if not neighbor_open and house_window_open:
+                self._house_window_open = True
+                delta = getattr(self.hub_coordinator, "window_house_setback_delta", 1.0)
                 min_limit = getattr(
                     self.room_config,
                     "min_temp",
                     getattr(self.room_config, "trv_min_temp", MIN_TEMP),
                 )
-                max_limit = getattr(
-                    self.room_config,
-                    "max_temp",
-                    getattr(self.room_config, "trv_max_temp", MAX_TEMP),
-                )
-                adjusted = max(
-                    min_limit,
-                    min(max_limit, base_target + offset_val),
-                )
+                adjusted = min(base_target, max(min_limit, base_target - delta))
                 self.debug(
                     "rooms",
-                    "Global quick offset applied: %+.1f°C (base=%.1f°C -> %.1f°C)",
-                    offset_val,
+                    "House-wide window open: reducing target by %.1f°C (base=%.1f°C -> %.1f°C)",
+                    delta,
                     base_target,
                     adjusted,
                 )
                 base_target = adjusted
 
-        # Round final target to configured step size to prevent fractional values
+        if base_target is not None and self.hub_coordinator:
+            offset = self.hub_coordinator.get_room_global_offset(self.entry_id)
+            if offset:
+                base_target = max(
+                    self.room_config.min_temp,
+                    min(self.room_config.max_temp, base_target + offset),
+                )
+
         if base_target is not None:
             step = self.room_config.target_temp_step
             base_target = round(round(base_target / step) * step, 1)
@@ -2744,14 +2826,8 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         last_commanded = self.trv_manager.get_last_commanded(entity_id)
         if last_commanded and last_commanded.get("temperature") is not None:
             last_sent_temp = last_commanded["temperature"]
-            uncalibrated_temp = last_commanded.get("uncalibrated_target")
             last_cmd_time = last_commanded.get("timestamp")
-
-            # If new temp matches last sent command (calibrated or uncalibrated), it's just the TRV obeying us
-            matches_commanded = abs(new_temp - last_sent_temp) < 2.0 or (
-                uncalibrated_temp is not None
-                and abs(new_temp - uncalibrated_temp) < 2.0
-            )
+            matches_commanded = abs(new_temp - last_sent_temp) < 0.1
             if matches_commanded:
                 _LOGGER.debug(
                     "TRV %s: State matches last commanded value (%.1f), ignoring as echo",
@@ -2774,6 +2850,10 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                             "TRV %s: Firmware revert lockout cleared (accepted command)",
                             entity_id,
                         )
+                return
+
+            if self.orchestrator.is_in_grace_period():
+                self._last_trv_targets[entity_id] = new_temp
                 return
 
             # Post-command grace period: TRV firmware may revert our command
@@ -2843,6 +2923,10 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                         self.trv_manager._last_applied_target = None
                         return
 
+        if self.orchestrator.is_in_grace_period():
+            self._last_trv_targets[entity_id] = new_temp
+            return
+
         # Get hub mode to determine reference value and timeout
         hub_mode = self.get_hub_mode()
 
@@ -2883,29 +2967,33 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             # Schedule restoration in next update cycle
             return
 
-        # Check if this is a manual override (different from reference)
-        if abs(new_temp - reference_target) > 0.2:
-            # Store last known target to detect TaDIY vs manual changes
-            last_known = self._last_trv_targets.get(entity_id)
+        # A physical adjustment starts from the calibrated device setpoint.
+        # Translate the change back into room degrees when that baseline is known.
+        override_temp = new_temp
+        if (
+            last_commanded
+            and last_commanded.get("temperature") is not None
+            and abs(old_temp - last_commanded["temperature"]) < 0.1
+            and self._commanded_target is not None
+        ):
+            override_temp = max(
+                MIN_TEMP, min(MAX_TEMP, self._commanded_target + new_temp - old_temp)
+            )
+            override_temp = round(override_temp, 2)
 
-            # Only create override if this wasn't set by TaDIY
-            if last_known is None or abs(new_temp - last_known) > 0.2:
+        # Compare physical state changes in device degrees and overrides in room degrees.
+        if abs(override_temp - reference_target) > 0.05 or (
+            self._commanded_target is not None
+            and abs(override_temp - self._commanded_target) > 0.05
+        ):
+            last_known = self._last_trv_targets.get(entity_id)
+            if last_known is None or abs(new_temp - last_known) >= 0.1:
                 # Get next schedule block time for timeout calculation (only relevant for schedule mode)
                 next_block_time = None
                 if hub_mode not in ("manual", "off"):
-                    friday_weekend_start_hour = DEFAULT_FRIDAY_WEEKEND_START_HOUR
-                    homeoffice_end_hour = DEFAULT_HOMEOFFICE_END_HOUR
-                    if self.hub_coordinator:
-                        friday_weekend_start_hour = (
-                            self.hub_coordinator.global_settings.get(
-                                CONF_FRIDAY_WEEKEND_START_HOUR,
-                                DEFAULT_FRIDAY_WEEKEND_START_HOUR,
-                            )
-                        )
-                        homeoffice_end_hour = self.hub_coordinator.global_settings.get(
-                            CONF_HOMEOFFICE_END_HOUR,
-                            DEFAULT_HOMEOFFICE_END_HOUR,
-                        )
+                    friday_weekend_start_hour, homeoffice_end_hour = (
+                        self.get_schedule_transition_hours()
+                    )
                     next_change = self.schedule_engine.get_next_schedule_change(
                         self.room_config.name,
                         hub_mode,
@@ -2920,13 +3008,13 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                     entity_id,
                     hub_mode,
                     reference_target,
-                    new_temp,
+                    override_temp,
                     override_timeout,
                 )
                 self.override_manager.create_override(
                     entity_id=entity_id,
                     scheduled_temp=reference_target,
-                    override_temp=new_temp,
+                    override_temp=override_temp,
                     timeout_mode=override_timeout,
                     next_block_time=next_block_time,
                 )
@@ -2940,14 +3028,14 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                     self.override_manager.create_override(
                         entity_id=other_trv,
                         scheduled_temp=reference_target,
-                        override_temp=new_temp,
+                        override_temp=override_temp,
                         timeout_mode=override_timeout,
                         next_block_time=next_block_time,
                     )
                     _LOGGER.debug(
                         "TRV %s: Syncing override %.1f°C from %s",
                         other_trv,
-                        new_temp,
+                        override_temp,
                         entity_id,
                     )
 
@@ -3001,7 +3089,9 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         humidity = self.sensor_manager.get_humidity()
 
         # Update temperature-based window detection before checking window state
-        self.sensor_manager.update_temp_drop_detection(fused_temp)
+        self.sensor_manager.update_temp_drop_detection(
+            self.sensor_manager.window_temperature
+        )
         window_open = self.sensor_manager.is_window_open()
 
         # Update overshoot tracking with current temperature
@@ -3028,6 +3118,12 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 self._firmware_revert_lockout_until.clear()
                 self.trv_manager.clear_all_lockouts()
         self._last_hub_mode = hub_mode
+        if hub_mode == "manual" and self.manual_hold_target is None:
+            self.manual_hold_target = self._commanded_target or 20.0
+            await self.async_save_overrides()
+        elif hub_mode != "manual" and self.manual_hold_target is not None:
+            self.manual_hold_target = None
+            await self.async_save_overrides()
 
         # 3. Handle Window Logic
         window_state = self._calculate_window_state(window_open)
@@ -3039,6 +3135,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         expired = self.override_manager.check_expired_overrides()
         if expired:
             self.debug("rooms", "Expired overrides cleared: %s", expired)
+            await self.async_save_overrides()
 
         active_override = self.override_manager.get_active_override()
         override_target = active_override.override_temp if active_override else None
@@ -3090,7 +3187,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         )
         if overheat:
             enforce_target = True
-            # Keep final_target but force heating off via should_heat below
+            final_target = self.room_config.min_temp
         if frost_emergency and not overheat:
             enforce_target = True
             final_target = max(final_target or 10.0, 10.0)
@@ -3121,7 +3218,14 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             )
 
         # Per-room opt-out (e.g. bedroom should not cycle at night)
-        room_valve_protection_disabled = self.room_config.disable_valve_protection
+        room_valve_protection_disabled = (
+            self.room_config.disable_valve_protection
+            or window_state.heating_should_stop
+            or self._manual_room_off
+            or hub_mode == "off"
+            or overheat
+            or frost_emergency
+        )
 
         if (
             not room_valve_protection_disabled
@@ -3211,7 +3315,25 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 " [OVERHEAT]" if overheat else (" [FROST]" if frost_emergency else ""),
             )
 
-            await self.trv_manager.apply_target(final_target, should_heat=should_heat)
+            await self.trv_manager.apply_target(
+                final_target,
+                should_heat=should_heat,
+                safety_override=(
+                    overheat
+                    or frost_emergency
+                    or window_state.heating_should_stop
+                    or self._manual_room_off
+                    or hub_mode == "off"
+                ),
+            )
+            if should_heat and (
+                self._next_calibration_checkpoint is None
+                or dt_util.utcnow() >= self._next_calibration_checkpoint
+            ):
+                self._next_calibration_checkpoint = dt_util.utcnow() + timedelta(
+                    minutes=5
+                )
+                await self.async_save_calibrations()
             self.safety_manager.on_trv_command_sent(fused_temp)
 
             # Update room coupling heating status (heat transfer to neighbors)
@@ -3245,7 +3367,8 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             self._commanded_target = final_target
             self._commanded_hvac_mode = (
                 "off"
-                if (hub_mode == "off" or window_state.heating_should_stop)
+                if not should_heat
+                and (overheat or hub_mode == "off" or window_state.heating_should_stop)
                 else "heat"
             )
             self._last_final_target = final_target
@@ -3383,7 +3506,9 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             self._last_fused_temp = fused_temp
 
         # Determine human-readable target source description
-        if active_override:
+        if window_state.heating_should_stop:
+            target_source = "Fenster offen / Lüftungspause"
+        elif active_override:
             expiry = active_override.expires_at
             duration = (
                 f"bis {dt_util.as_local(expiry):%H:%M}" if expiry else "dauerhaft"
@@ -3488,6 +3613,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             decision_time=dt_util.utcnow(),
             active_temp_sensor=self.sensor_manager.active_sensor_id,
             sensor_fallback_active=self.sensor_manager.is_fallback_active,
+            frost_emergency=frost_emergency and not overheat,
         )
 
         # Increment update counter
@@ -3513,6 +3639,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
 
         raw_state = WindowState(
             is_open=window_open,
+            detection_method=self.sensor_manager.window_detection_method,
             reason="window_open_heating_disabled" if window_open else "window_closed",
             last_change=dt_util.utcnow(),
         )

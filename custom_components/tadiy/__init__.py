@@ -9,9 +9,9 @@ from typing import TYPE_CHECKING
 import voluptuous as vol
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_NAME, Platform
+from homeassistant.const import CONF_NAME, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 
@@ -200,6 +200,14 @@ SERVICE_SET_HEATING_CURVE_SCHEMA = vol.Schema(
         ),
     }
 )
+
+
+def _target_temp_step(value: float) -> float:
+    if not 0.1 <= value <= 1.0:
+        raise vol.Invalid("Target temperature step must be between 0.1 and 1.0")
+    return value
+
+
 SERVICE_GET_SCHEDULE_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
@@ -383,7 +391,7 @@ async def async_setup_hub(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 room_coord.hub_coordinator = hub_coordinator
 
     # Apply debug settings from hub config
-    _apply_debug_settings(entry.data)
+    _apply_debug_settings(combined_hub_data)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -394,7 +402,7 @@ async def async_setup_hub(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await async_register_lovelace_resources(hass)
 
     # Register custom panel (only if enabled in config)
-    show_panel = entry.data.get(CONF_SHOW_PANEL, True)
+    show_panel = combined_hub_data.get(CONF_SHOW_PANEL, True)
     if show_panel:
         from .panel import async_register_panel
 
@@ -459,6 +467,15 @@ async def async_setup_room(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+
+    async def save_room_checkpoints(_event) -> None:
+        await room_coordinator.async_save_calibrations()
+        await room_coordinator.async_save_heating_stats()
+        await room_coordinator.async_save_savings_stats()
+
+    entry.async_on_unload(
+        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, save_room_checkpoints)
+    )
     return True
 
 
@@ -534,9 +551,8 @@ async def async_register_services(
 
     async def handle_set_homeoffice_tomorrow(call: ServiceCall) -> None:
         enabled = call.data.get("enabled", True)
-        if hasattr(hub_coordinator, "set_homeoffice_tomorrow"):
-            hub_coordinator.set_homeoffice_tomorrow(enabled)
-            await hub_coordinator.async_request_refresh()
+        await hub_coordinator.async_set_homeoffice_tomorrow(enabled)
+        await hub_coordinator.async_request_refresh()
 
     async def handle_set_heating_curve(call: ServiceCall) -> None:
         room_name = call.data.get(ATTR_ROOM)
@@ -627,8 +643,8 @@ async def async_register_services(
 
     async def handle_set_schedule(call: ServiceCall) -> None:
         """Set schedule for a room."""
-        from .const import SCHEDULE_TYPE_WEEKDAY, SCHEDULE_TYPE_WEEKEND
-        from .core.schedule_model import DaySchedule
+        from .const import SCHEDULE_TYPE_WEEKDAY
+        from .core.schedule_model import DaySchedule, RoomSchedule
         from .schedule_storage import ScheduleStorageManager, ScheduleUIBlock
 
         entity_id = call.data.get(ATTR_ENTITY_ID)
@@ -650,42 +666,51 @@ async def async_register_services(
                     break
 
         if not room_coord or not room_coord.schedule_engine:
-            _LOGGER.error("Room not found for entity: %s", entity_id)
-            return
+            raise HomeAssistantError(f"TaDIY room not found for {entity_id}")
 
         room_name = room_coord.room_config.name
 
-        # Convert to UI blocks and validate
-        ui_blocks = [ScheduleUIBlock.from_dict(b) for b in blocks_data]
-        is_valid, error = ScheduleStorageManager.validate_ui_blocks(ui_blocks)
+        if schedule_type not in ScheduleStorageManager.get_mode_schedule_types(mode):
+            raise HomeAssistantError(
+                f"Invalid TaDIY schedule type {schedule_type!r} for mode {mode!r}"
+            )
+        if mode not in hub_coordinator.get_custom_modes():
+            raise HomeAssistantError(f"Unknown TaDIY mode {mode!r}")
 
-        if not is_valid:
-            _LOGGER.error("Invalid schedule blocks: %s", error)
-            return
+        try:
+            ui_blocks = [ScheduleUIBlock.from_dict(block) for block in blocks_data]
+            is_valid, error = ScheduleStorageManager.validate_ui_blocks(ui_blocks)
+            if not is_valid:
+                raise ValueError(error)
+            schedule_blocks = ScheduleStorageManager.ui_blocks_to_schedule_blocks(
+                ui_blocks
+            )
+            day_schedule = DaySchedule(
+                schedule_type=schedule_type, blocks=schedule_blocks
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HomeAssistantError(f"Invalid TaDIY schedule: {exc}") from exc
 
-        # Convert to schedule blocks
-        schedule_blocks = ScheduleStorageManager.ui_blocks_to_schedule_blocks(ui_blocks)
-        day_schedule = DaySchedule(schedule_type=schedule_type, blocks=schedule_blocks)
+        # Commit the validated plan before publishing it to the room.
+        async with room_coord.schedule_update_lock:
+            current = room_coord.schedule_engine._room_schedules.get(room_name)
+            room_schedule = (
+                RoomSchedule.from_dict(current.to_dict())
+                if current
+                else RoomSchedule(room_name=room_name)
+            )
+            if mode == "normal":
+                if schedule_type == SCHEDULE_TYPE_WEEKDAY:
+                    room_schedule.normal_weekday = day_schedule
+                else:
+                    room_schedule.normal_weekend = day_schedule
+            elif mode == "homeoffice":
+                room_schedule.homeoffice_daily = day_schedule
+            else:
+                room_schedule.set_custom_schedule(mode, day_schedule)
 
-        # Update room schedule
-        room_schedule = room_coord.schedule_engine._room_schedules.get(room_name)
-
-        if not room_schedule:
-            from .core.schedule_model import RoomSchedule
-
-            room_schedule = RoomSchedule(room_name=room_name)
-            room_coord.schedule_engine._room_schedules[room_name] = room_schedule
-
-        # Set the schedule based on mode and type
-        if mode == "normal":
-            if schedule_type == SCHEDULE_TYPE_WEEKDAY:
-                room_schedule.normal_weekday = day_schedule
-            elif schedule_type == SCHEDULE_TYPE_WEEKEND:
-                room_schedule.normal_weekend = day_schedule
-        elif mode == "homeoffice":
-            room_schedule.homeoffice_daily = day_schedule
-        else:
-            room_schedule.set_custom_schedule(mode, day_schedule)
+            await room_coord.schedule_store.async_save(room_schedule.to_dict())
+            room_coord.schedule_engine.update_room_schedule(room_name, room_schedule)
 
         # Clear any next_block/always overrides and force immediate target application
         for trv_id, override in list(room_coord.override_manager._overrides.items()):
@@ -694,7 +719,6 @@ async def async_register_services(
         room_coord.trv_manager._last_applied_target = None
 
         # Save and refresh
-        await room_coord.async_save_schedules()
         await room_coord.async_save_overrides()
         await room_coord.async_request_refresh()
         _LOGGER.info("Schedule updated for %s - %s/%s", room_name, mode, schedule_type)
@@ -824,7 +848,7 @@ async def async_register_services(
             _LOGGER.error("Invalid location override: %s", location_override)
             return
 
-        hub_coordinator.set_location_override(override_value)
+        await hub_coordinator.async_set_location_override(override_value)
         _LOGGER.info("Location override set to: %s", location_override)
 
         # Request refresh to apply changes immediately
@@ -1059,7 +1083,9 @@ async def async_register_services(
             vol.Optional(CONF_COUPLING_STRENGTH): vol.Coerce(float),
             vol.Optional(CONF_HYSTERESIS): vol.Coerce(float),
             vol.Optional("tolerance"): vol.Coerce(float),
-            vol.Optional(CONF_TARGET_TEMP_STEP): vol.Coerce(float),
+            vol.Optional(CONF_TARGET_TEMP_STEP): vol.All(
+                vol.Coerce(float), _target_temp_step
+            ),
             vol.Optional(CONF_TRV_MIN_TEMP): vol.Coerce(float),
             vol.Optional(CONF_DEFAULT_TRV_MIN_TEMP): vol.Coerce(float),
             vol.Optional(CONF_TRV_MAX_TEMP): vol.Coerce(float),
@@ -1084,6 +1110,7 @@ async def async_register_services(
             _LOGGER.error("Cannot set hub config: No hub entry found")
             return
 
+        new_data = dict(hub_entry.data)
         new_options = dict(hub_entry.options)
         for key in [
             CONF_FROST_PROTECTION_TEMP,
@@ -1132,8 +1159,10 @@ async def async_register_services(
             if key in call.data:
                 val = call.data[key]
                 if val is None:
+                    new_data.pop(key, None)
                     new_options.pop(key, None)
                     if key == CONF_DONT_HEAT_BELOW_OUTDOOR:
+                        new_data.pop(CONF_GLOBAL_DONT_HEAT_BELOW, None)
                         new_options.pop(CONF_GLOBAL_DONT_HEAT_BELOW, None)
                 else:
                     new_options[key] = val
@@ -1180,7 +1209,7 @@ async def async_register_services(
         # Fehleranalyse: Aktualisiere sowohl data als auch options, um Konsistenz zwischen
         # OptionsFlow, Services und Neustarts zu gewährleisten.
         hass.config_entries.async_update_entry(
-            hub_entry, data={**hub_entry.data, **new_options}, options=new_options
+            hub_entry, data={**new_data, **new_options}, options=new_options
         )
         # Apply immediately to running hub coordinator
         entry_data = hass.data.get(DOMAIN, {}).get(hub_entry.entry_id, {})
@@ -1188,9 +1217,7 @@ async def async_register_services(
         if coord:
             # Fehleranalyse: AttributeError 'mappingproxy' object has no attribute 'update'
             # Sicherstellen, dass config_data immer ein modifizierbares dict ist.
-            updated_config = dict(getattr(coord, "config_data", {}))
-            updated_config.update(new_options)
-            coord.config_data = updated_config
+            coord.config_data = {**new_data, **new_options}
             coord._update_global_settings()
             coord.async_update_listeners()
             hass.async_create_task(coord.async_request_refresh())
@@ -1244,7 +1271,9 @@ async def async_register_services(
             vol.Optional(CONF_AWAY_TEMPERATURE): vol.Any(None, vol.Coerce(float)),
             vol.Optional("tolerance"): vol.Any(None, vol.Coerce(float)),
             vol.Optional(CONF_HYSTERESIS): vol.Any(None, vol.Coerce(float)),
-            vol.Optional(CONF_TARGET_TEMP_STEP): vol.Any(None, vol.Coerce(float)),
+            vol.Optional(CONF_TARGET_TEMP_STEP): vol.Any(
+                None, vol.All(vol.Coerce(float), _target_temp_step)
+            ),
             vol.Optional(CONF_USE_PID_CONTROL): vol.Any(None, cv.boolean),
             vol.Optional(CONF_PID_KP): vol.Any(None, vol.Coerce(float)),
             vol.Optional(CONF_PID_KI): vol.Any(None, vol.Coerce(float)),
@@ -1627,6 +1656,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
 
     if unload_ok:
+        if entry_data.get("type") == "room":
+            await coordinator.async_save_heating_stats()
+            await coordinator.async_save_savings_stats()
         hass.data[DOMAIN].pop(entry.entry_id)
 
         if entry_data.get("type") == "hub":
@@ -1648,6 +1680,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_SET_ROOM_CONFIG)
             hass.services.async_remove(DOMAIN, SERVICE_CLEAR_OVERRIDE)
             hass.services.async_remove(DOMAIN, SERVICE_SET_LOCATION_OVERRIDE)
+            hass.services.async_remove(DOMAIN, SERVICE_SET_GLOBAL_OFFSET)
+            hass.services.async_remove(DOMAIN, SERVICE_REFRESH_WEATHER_FORECAST)
+            hass.services.async_remove(DOMAIN, SERVICE_START_PID_AUTOTUNE)
+            hass.services.async_remove(DOMAIN, SERVICE_STOP_PID_AUTOTUNE)
+            hass.services.async_remove(DOMAIN, SERVICE_APPLY_PID_AUTOTUNE)
             hass.data[DOMAIN].pop("hub_coordinator", None)
 
     return unload_ok

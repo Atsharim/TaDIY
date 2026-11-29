@@ -945,15 +945,15 @@ class TaDIYHeatingTimeSensor(CoordinatorEntity, SensorEntity):
 
     def _persist(self) -> None:
         """Save stats to coordinator storage (debounced)."""
+        self.coordinator.heating_stats = {
+            "today_seconds": self._today_seconds,
+            "last_date": self._last_date,
+            "daily_history": self._daily_history,
+        }
         self._save_counter += 1
-        # Save every 10 updates (~10 minutes at 60s interval)
+        # Checkpoint every ten coordinator updates.
         if self._save_counter >= 10:
             self._save_counter = 0
-            self.coordinator.heating_stats = {
-                "today_seconds": self._today_seconds,
-                "last_date": self._last_date,
-                "daily_history": self._daily_history,
-            }
             self.coordinator.hass.async_create_task(
                 self.coordinator.async_save_heating_stats()
             )
@@ -1201,17 +1201,17 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
 
     def _persist(self) -> None:
         """Save stats to coordinator storage (debounced)."""
+        self.coordinator.savings_stats = {
+            "window_seconds": self._window_seconds,
+            "away_seconds": self._away_seconds,
+            "weather_seconds": self._weather_seconds,
+            "last_date": self._last_date,
+            "daily_history": self._daily_history,
+        }
         self._save_counter += 1
-        # Save every 10 updates (~10 minutes at 60s interval)
+        # Checkpoint every ten coordinator updates.
         if self._save_counter >= 10:
             self._save_counter = 0
-            self.coordinator.savings_stats = {
-                "window_seconds": self._window_seconds,
-                "away_seconds": self._away_seconds,
-                "weather_seconds": self._weather_seconds,
-                "last_date": self._last_date,
-                "daily_history": self._daily_history,
-            }
             self.coordinator.hass.async_create_task(
                 self.coordinator.async_save_savings_stats()
             )

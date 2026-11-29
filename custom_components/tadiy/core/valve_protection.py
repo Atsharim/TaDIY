@@ -42,6 +42,9 @@ class ValveProtectionState:
             "last_cycle": self.last_cycle.isoformat() if self.last_cycle else None,
             "cycling_active": self.cycling_active,
             "cycle_phase": self.cycle_phase,
+            "cycle_started": self.cycle_started.isoformat()
+            if self.cycle_started
+            else None,
         }
 
     @classmethod
@@ -53,6 +56,15 @@ class ValveProtectionState:
                 last_cycle = datetime.fromisoformat(data["last_cycle"])
             except (ValueError, TypeError):
                 pass
+        if last_cycle:
+            last_cycle = dt_util.as_utc(last_cycle)
+        if data.get("cycling_active"):
+            # Recompute heat demand at startup and do not replay an interrupted exercise.
+            try:
+                started = dt_util.as_utc(datetime.fromisoformat(data["cycle_started"]))
+            except (KeyError, ValueError, TypeError):
+                started = dt_util.utcnow()
+            last_cycle = max(last_cycle, started) if last_cycle else started
         return cls(last_cycle=last_cycle)
 
 

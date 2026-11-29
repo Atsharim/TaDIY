@@ -121,6 +121,8 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
     @property
     def hvac_mode(self) -> HVACMode:
         """Return hvac operation mode."""
+        if getattr(self.coordinator.data, "frost_emergency", False) is True:
+            return HVACMode.HEAT
         if getattr(self.coordinator, "_manual_room_off", False):
             return HVACMode.OFF
         if (
@@ -198,6 +200,12 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
             "entry_id": self._entry.entry_id,
             "trv_entities": list(self._trv_entity_ids or []),
         }
+        window_state = getattr(self.coordinator.data, "window_state", None)
+        if window_state is not None:
+            attrs["window_open"] = window_state.raw_is_open
+            attrs["window_heating_should_stop"] = window_state.heating_should_stop
+            attrs["window_detection_method"] = window_state.detection_method
+
         if self.coordinator and self.coordinator.data:
             data = self.coordinator.data
             if data.current_temperature is not None:
@@ -419,8 +427,14 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
             # Schedule mode: use scheduled target and configured timeout
             reference_target = self.coordinator.get_scheduled_target() or 20.0
             override_timeout = self.coordinator.get_override_timeout()
+            friday_hour, homeoffice_hour = (
+                self.coordinator.get_schedule_transition_hours()
+            )
             next_change = self.coordinator.schedule_engine.get_next_schedule_change(
-                self.coordinator.room_config.name, hub_mode
+                self.coordinator.room_config.name,
+                hub_mode,
+                friday_weekend_start_hour=friday_hour,
+                homeoffice_end_hour=homeoffice_hour,
             )
             next_block_time = next_change[0] if next_change else None
 
@@ -433,7 +447,7 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
                 timeout_mode=override_timeout,
                 next_block_time=next_block_time,
             )
-        self.hass.async_create_task(self.coordinator.async_save_overrides())
+        await self.coordinator.async_save_overrides(raise_on_error=True)
         _LOGGER.info(
             "Room %s: Created override in %s mode (reference=%.1f, target=%.1f, timeout=%s)",
             self._room_name,
@@ -443,82 +457,8 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
             override_timeout,
         )
 
-        # Get current room temperature for auto-calibration
-        room_temp = (
-            self.coordinator.current_room_data.current_temperature
-            if self.coordinator.current_room_data
-            else None
-        )
-
-        # Set temperature for all TRVs in the room (with calibration)
-        for trv_entity_id in self._trv_entity_ids:
-            try:
-                # Get TRV current temperature
-                trv_state = self.hass.states.get(trv_entity_id)
-                trv_temp = None
-                if trv_state:
-                    trv_current = trv_state.attributes.get("current_temperature")
-                    if trv_current:
-                        try:
-                            trv_temp = float(trv_current)
-                        except (ValueError, TypeError):
-                            pass
-
-                # Update auto-calibration if applicable
-                if room_temp and trv_temp:
-                    self.coordinator.calibration_manager.update_calibration(
-                        trv_entity_id, trv_temp, room_temp
-                    )
-
-                # Get calibrated target with offset compensation
-                calibrated_temp = (
-                    self.coordinator.calibration_manager.get_calibrated_target(
-                        trv_entity_id,
-                        temperature,
-                        room_temp,
-                        trv_temp,
-                        max_temp=self.max_temp,
-                    )
-                )
-
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_temperature",
-                    {"entity_id": trv_entity_id, "temperature": calibrated_temp},
-                    blocking=True,
-                )
-
-                # Update last known target to prevent re-detection as manual change
-                self.coordinator._last_trv_targets[trv_entity_id] = calibrated_temp
-
-                # Log calibration info
-                cal_info = self.coordinator.calibration_manager.get_calibration_info(
-                    trv_entity_id
-                )
-                if cal_info and cal_info["mode"] != "disabled":
-                    _LOGGER.debug(
-                        "TRV %s: Set target %.1f°C (calibrated from %.1f°C, mode=%s)",
-                        trv_entity_id,
-                        calibrated_temp,
-                        temperature,
-                        cal_info["mode"],
-                    )
-                else:
-                    _LOGGER.debug(
-                        "TRV %s: Set target %.1f°C (no calibration)",
-                        trv_entity_id,
-                        temperature,
-                    )
-
-            except Exception as err:
-                _LOGGER.error(
-                    "Failed to set temperature for %s: %s", trv_entity_id, err
-                )
-
-        # Immediately update commanded target to reflect user's choice
-        # This prevents bouncing while waiting for next update cycle
-        self.coordinator._commanded_target = temperature
-        self.async_write_ha_state()
+        # Use the same safety, calibration and command tracking as scheduled changes.
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self) -> None:
         """Turn off the climate entity."""
@@ -532,26 +472,8 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
         """Set new target hvac mode for all TRVs in this room."""
         # Notify coordinator of user interaction for grace period
         self.coordinator.notify_user_interaction()
-        if hasattr(self.coordinator, "set_manual_room_off"):
-            self.coordinator.set_manual_room_off(hvac_mode == HVACMode.OFF)
-        else:
-            self.coordinator._commanded_hvac_mode = (
-                "heat" if hvac_mode == HVACMode.HEAT else "off"
-            )
-
-        # Set HVAC mode for all TRVs in the room
-        for trv_entity_id in self._trv_entity_ids:
-            try:
-                await self.hass.services.async_call(
-                    "climate",
-                    "set_hvac_mode",
-                    {"entity_id": trv_entity_id, "hvac_mode": hvac_mode},
-                    blocking=True,
-                )
-            except Exception as err:
-                _LOGGER.error("Failed to set HVAC mode for %s: %s", trv_entity_id, err)
-
-        self.async_write_ha_state()
+        self.coordinator.set_manual_room_off(hvac_mode == HVACMode.OFF)
+        await self.coordinator.async_save_overrides(raise_on_error=True)
         await self.coordinator.async_request_refresh()
 
     @callback

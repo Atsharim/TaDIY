@@ -84,6 +84,9 @@ class SensorManager:
         self.active_sensor_id: str | None = None
         self.last_valid_sensor_time: datetime | None = None
         # Temperature-based window detection state
+        self.window_detection_method = "temperature_drop"
+        self._window_temperature: float | None = None
+        self._window_temperature_source: str | None = None
         self._temp_drop_history: list[tuple[float, float]] = []  # (temp, timestamp)
         self._temp_drop_detected: bool = False
         self._temp_drop_count: int = 0
@@ -194,6 +197,13 @@ class SensorManager:
                     len(trv_readings),
                     raw_temp or 0,
                 )
+
+        source = self.active_sensor_id
+        if source != self._window_temperature_source:
+            self._temp_drop_history.clear()
+            self._temp_drop_count = 0
+            self._window_temperature_source = source
+        self._window_temperature = main_temp if main_temp is not None else raw_temp
 
         if raw_temp is None:
             self._debug("Temperature: NO SENSORS AVAILABLE")
@@ -328,36 +338,39 @@ class SensorManager:
 
     def is_window_open(self) -> bool:
         """Check if any window is open (sensor or temperature-based detection)."""
-        # 1. Check physical window sensors
         window_ids = self.coordinator.room_config.window_sensor_ids
-        if window_ids:
-            for entity_id in window_ids:
-                state = self.hass.states.get(entity_id)
-                if state and state.state == "on":
-                    self._debug("Window: %s is OPEN (sensor)", entity_id)
-                    return True
+        contact_available = bool(window_ids)
+        for entity_id in window_ids:
+            state = self.hass.states.get(entity_id)
+            if state and state.state == "on":
+                self.window_detection_method = "contact_sensor"
+                self._debug("Window: %s is OPEN (sensor)", entity_id)
+                return True
+            if not state or state.state != "off":
+                contact_available = False
 
-        # 2. Check temperature-based detection only as fallback for rooms
-        # without physical window sensors (avoids false positives when a
-        # real sensor reports "closed" but the room cools down naturally)
-        if not window_ids and self._temp_drop_detected:
-            self._debug("Window: OPEN (temperature drop detected)")
-            return True
+        self.window_detection_method = (
+            "contact_sensor" if contact_available else "temperature_drop"
+        )
+        return not contact_available and self._temp_drop_detected
 
-        return False
+    @property
+    def window_temperature(self) -> float | None:
+        """Return the last unsmoothed temperature read for ventilation detection."""
+        return self._window_temperature
 
     def update_temp_drop_detection(self, current_temp: float | None) -> None:
-        """Track temperature drops to detect open windows without sensors.
-
-        Call this every update cycle with the current fused temperature.
-        A rapid drop (>TEMP_DROP_THRESHOLD in TEMP_DROP_WINDOW seconds)
-        confirmed TEMP_DROP_CONFIRM times triggers the detection.  The
-        detection clears when temperature stabilises or rises.
-        """
-        if current_temp is None:
-            return
-
+        """Detect rapid temperature drops using an unsmoothed room reading."""
         now = _time.monotonic()
+        if current_temp is None:
+            if (
+                self._temp_drop_history
+                and now - self._temp_drop_history[-1][1] >= self.TEMP_DROP_WINDOW
+            ):
+                self._temp_drop_history.clear()
+                self._temp_drop_count = 0
+                self._temp_drop_detected = False
+            return
         self._temp_drop_history.append((current_temp, now))
 
         # Prune entries older than the detection window
@@ -367,10 +380,14 @@ class SensorManager:
         ]
 
         if len(self._temp_drop_history) < 2:
+            self._temp_drop_detected = False
+            self._temp_drop_count = 0
             return
 
-        oldest_temp = self._temp_drop_history[0][0]
-        drop = oldest_temp - current_temp
+        recent_peak, peak_time = max(
+            self._temp_drop_history, key=lambda reading: reading[0]
+        )
+        drop = recent_peak - current_temp
 
         if drop >= self.TEMP_DROP_THRESHOLD:
             self._temp_drop_count += 1
@@ -379,7 +396,7 @@ class SensorManager:
                     self._debug(
                         "Window: Temp drop DETECTED (%.1f°C in %.0fs, count=%d)",
                         drop,
-                        now - self._temp_drop_history[0][1],
+                        now - peak_time,
                         self._temp_drop_count,
                     )
                 self._temp_drop_detected = True

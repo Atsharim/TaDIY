@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import logging
+import re
 from datetime import time
 from typing import Any
 
@@ -10,13 +10,36 @@ from .const import (
     HUB_MODE_NORMAL,
     MODE_MANUAL,
     MODE_OFF,
+    SCHEDULE_TEMP_FROST,
+    SCHEDULE_TEMP_OFF,
     SCHEDULE_TYPE_DAILY,
     SCHEDULE_TYPE_WEEKDAY,
     SCHEDULE_TYPE_WEEKEND,
 )
 from .core.schedule_model import ScheduleBlock
 
-_LOGGER = logging.getLogger(__name__)
+
+def _time_minutes(value: str, *, end: bool = False) -> int:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}", value):
+        raise ValueError(f"Invalid schedule time: {value!r}")
+    hour, minute = map(int, value.split(":"))
+    if end and (hour, minute) == (24, 0):
+        return 1440
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise ValueError(f"Invalid schedule time: {value!r}")
+    return hour * 60 + minute
+
+
+def _temperature(value: float | str) -> float | str:
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in (SCHEDULE_TEMP_FROST, SCHEDULE_TEMP_OFF):
+            return value
+        if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+            return float(value)
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    raise ValueError(f"Invalid schedule temperature: {value!r}")
 
 
 class ScheduleUIBlock:
@@ -64,38 +87,15 @@ class ScheduleStorageManager:
         The end_time is validated but not stored - it becomes the start_time
         of the next block.
         """
-        if not ui_blocks:
-            return []
-
-        schedule_blocks = []
+        blocks = []
         for ui_block in ui_blocks:
-            try:
-                # Parse start time
-                start_parts = ui_block.start_time.split(":")
-                if len(start_parts) != 2:
-                    raise ValueError(f"Invalid time format: {ui_block.start_time}")
-
-                hour = int(start_parts[0])
-                minute = int(start_parts[1])
-
-                # Validate time range
-                if not (0 <= hour <= 23 and 0 <= minute <= 59):
-                    raise ValueError(f"Time out of range: {hour}:{minute}")
-
-                start_time = time(hour, minute)
-
-            except (ValueError, IndexError) as e:
-                _LOGGER.error("Invalid time in UI block %s: %s", ui_block.start_time, e)
-                raise ValueError(f"Invalid time format: {ui_block.start_time}") from e
-
-            schedule_blocks.append(
+            start = _time_minutes(ui_block.start_time)
+            blocks.append(
                 ScheduleBlock(
-                    start_time=start_time,
-                    temperature=ui_block.temperature,
+                    time(*divmod(start, 60)), _temperature(ui_block.temperature)
                 )
             )
-
-        return schedule_blocks
+        return blocks
 
     @staticmethod
     def schedule_blocks_to_ui_blocks(
@@ -145,64 +145,29 @@ class ScheduleStorageManager:
         if not ui_blocks:
             return False, "At least one block is required"
 
-        # Sort by start time
-        sorted_blocks = sorted(ui_blocks, key=lambda b: b.start_time)
-
-        # Validate each individual block
-        for block in sorted_blocks:
-            # Parse times for comparison
-            try:
-                start_parts = block.start_time.split(":")
-                end_parts = block.end_time.split(":")
-
-                start_h, start_m = int(start_parts[0]), int(start_parts[1])
-                end_h, end_m = int(end_parts[0]), int(end_parts[1])
-
-                # Convert to minutes for comparison
-                start_minutes = start_h * 60 + start_m
-                end_minutes = end_h * 60 + end_m
-
-                # Special case: 23:59 is treated as end of day (1440 minutes)
-                if end_h == 23 and end_m == 59:
-                    end_minutes = 24 * 60
-
-                if start_minutes >= end_minutes:
-                    return (
-                        False,
-                        f"Block {block.start_time}-{block.end_time} has invalid time range",
-                    )
-
-            except (ValueError, IndexError):
-                return (
-                    False,
-                    f"Invalid time format in block {block.start_time}-{block.end_time}",
+        try:
+            blocks = sorted(
+                (
+                    _time_minutes(block.start_time),
+                    _time_minutes(block.end_time, end=True),
                 )
+                for block in ui_blocks
+            )
+            ScheduleStorageManager.ui_blocks_to_schedule_blocks(ui_blocks)
+        except (TypeError, ValueError) as exc:
+            return False, str(exc)
 
-        # First block must start at 00:00
-        if sorted_blocks[0].start_time != "00:00":
-            return False, "First block must start at 00:00"
+        # Older editors used 23:59 for the final end of day.
+        if blocks[-1][1] == 1439:
+            blocks[-1] = (blocks[-1][0], 1440)
+        if blocks[0][0] != 0 or blocks[-1][1] != 1440:
+            return False, "Schedule must cover 00:00 to 24:00"
 
-        # Last block must end at 24:00 or 23:59 (end of day)
-        last_end = sorted_blocks[-1].end_time
-        if last_end != "24:00" and last_end != "23:59":
-            return False, "Last block must end at 24:00 or 23:59"
-
-        # Check for gaps and overlaps
-        for i in range(len(sorted_blocks) - 1):
-            current_end = sorted_blocks[i].end_time
-            next_start = sorted_blocks[i + 1].start_time
-
-            if current_end != next_start:
-                if current_end < next_start:
-                    return (
-                        False,
-                        f"Gap between {current_end} and {next_start}",
-                    )
-                else:
-                    return (
-                        False,
-                        f"Overlap between {sorted_blocks[i].start_time} and {next_start}",
-                    )
+        previous_end = 0
+        for start, end in blocks:
+            if start >= end or start != previous_end:
+                return False, "Schedule contains an invalid range, gap or overlap"
+            previous_end = end
 
         return True, None
 

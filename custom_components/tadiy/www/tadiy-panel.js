@@ -10,6 +10,7 @@ class TaDiyPanel extends HTMLElement {
     this._hass = null;
     this._config = null;
     this._rooms = [];
+    this._pendingRoomTargets = new Map();
     this._hubMode = 'normal';
     this._hubModeOptions = [];
     this._hubModeEntityId = null;
@@ -83,13 +84,47 @@ class TaDiyPanel extends HTMLElement {
       if (
         oldState.attributes.temperature !== newState.attributes.temperature ||
         oldState.attributes.current_temperature !== newState.attributes.current_temperature ||
-        oldState.attributes.hvac_action !== newState.attributes.hvac_action
+        oldState.attributes.hvac_action !== newState.attributes.hvac_action ||
+        oldState.attributes.window_open !== newState.attributes.window_open ||
+        oldState.attributes.window_heating_should_stop !== newState.attributes.window_heating_should_stop ||
+        oldState.attributes.window_detection_method !== newState.attributes.window_detection_method
       ) {
         return true;
       }
     }
 
     return false;
+  }
+
+  _stepRoomTemperature(entityId, step) {
+    const state = this._hass?.states[entityId];
+    const pending = this._pendingRoomTargets.get(entityId);
+    const target = pending?.target ?? state?.attributes?.temperature;
+    if (!state || !Number.isFinite(target) || !Number.isFinite(step) || step === 0) return;
+
+    const min = state.attributes.min_temp ?? 5.0;
+    const max = state.attributes.max_temp ?? 30.0;
+    const next = Math.round((target + step) * 100) / 100;
+    const temperature = Math.min(max, Math.max(min, next));
+    if ((temperature - target) * step <= 0) return;
+
+    clearTimeout(pending?.timer);
+    const request = { target: temperature };
+    request.timer = setTimeout(async () => {
+      try {
+        await this._hass.callService('climate', 'set_temperature', {
+          entity_id: entityId,
+          temperature
+        });
+      } catch (err) {
+        console.error('Failed to set temperature:', err);
+      } finally {
+        if (this._pendingRoomTargets.get(entityId) === request) {
+          this._pendingRoomTargets.delete(entityId);
+        }
+      }
+    }, 150);
+    this._pendingRoomTargets.set(entityId, request);
   }
 
   set panel(panel) {
@@ -118,12 +153,19 @@ class TaDiyPanel extends HTMLElement {
         const roomSlug = entity.entity_id.replace('climate.', '').replace('tadiy_', '');
         const cleanSlug = normalize(roomSlug).replace(/[^a-z0-9]/g, '');
 
-        // Resolve window binary sensor
         const windowSensor = Object.values(this._hass.states).find(s =>
           s.entity_id.startsWith('binary_sensor.') &&
-          s.entity_id.endsWith('_window') &&
-          normalize(s.entity_id).replace(/[^a-z0-9]/g, '').includes(cleanSlug)
+          (
+            (entity.attributes.entry_id && s.attributes.entry_id === entity.attributes.entry_id &&
+              ['contact_sensor', 'temperature_drop'].includes(s.attributes.detection_method)) ||
+            (s.entity_id.endsWith('_window') && entity.attributes.room_name &&
+              s.attributes.room_name === entity.attributes.room_name)
+          )
         );
+        const windowOpen = entity.attributes.window_open ??
+          (windowSensor?.state === 'on' ? true : windowSensor?.state === 'off' ? false : null);
+        const windowDetection = entity.attributes.window_detection_method ??
+          windowSensor?.attributes?.detection_method;
 
         // Resolve heating problem sensor
         const problemSensor = Object.values(this._hass.states).find(s =>
@@ -222,7 +264,11 @@ class TaDiyPanel extends HTMLElement {
           comfort_level: entity.attributes.comfort_level || (comfortSensor ? comfortSensor.state : null),
           comfort_color: entity.attributes.comfort_color || (comfortSensor?.attributes?.comfort_color) || '#059669',
           comfort_score: entity.attributes.comfort_score,
-          window_open: windowSensor ? windowSensor.state === 'on' : false,
+          window_open: windowOpen,
+          window_heating_should_stop: entity.attributes.window_heating_should_stop ??
+            windowSensor?.attributes?.heating_should_stop ?? false,
+          window_status_known: windowOpen === true ||
+            (windowOpen === false && windowDetection === 'contact_sensor'),
           has_problem: problemSensor ? problemSensor.state === 'on' : false,
           problem_desc: problemSensor?.attributes?.description || null,
           clear_override_btn: clearBtn ? clearBtn.entity_id : null,
@@ -1536,9 +1582,9 @@ class TaDiyPanel extends HTMLElement {
 
         <div class="room-badges">
           ${room.window_open ? `
-            <div class="badge window-open"><ha-icon icon="${openIcon}" style="--mdc-icon-size: 14px; margin-right: 4px;"></ha-icon> ${contactName} offen (Heizstopp)</div>
+            <div class="badge window-open"><ha-icon icon="${openIcon}" style="--mdc-icon-size: 14px; margin-right: 4px;"></ha-icon> ${contactName} offen${room.window_heating_should_stop ? ' (Heizstopp)' : ''}</div>
           ` : `
-            <div class="badge window-closed"><ha-icon icon="${closedIcon}" style="--mdc-icon-size: 14px; margin-right: 4px;"></ha-icon> ${contactName} zu</div>
+            <div class="badge window-closed"><ha-icon icon="${closedIcon}" style="--mdc-icon-size: 14px; margin-right: 4px;"></ha-icon> ${contactName} ${room.window_status_known ? 'zu' : 'nicht bestätigt'}${room.window_heating_should_stop ? ' (Heizstopp)' : ''}</div>
           `}
 
           ${room.has_problem ? `
@@ -1777,9 +1823,9 @@ class TaDiyPanel extends HTMLElement {
           </div>
           <div class="tado-extra-row">
             ${room.window_open ? `
-              <span class="tado-badge"><ha-icon icon="mdi:window-open-variant" style="--mdc-icon-size: 14px; margin-right: 4px; vertical-align: text-bottom;"></ha-icon>Offen</span>
+              <span class="tado-badge"><ha-icon icon="mdi:window-open-variant" style="--mdc-icon-size: 14px; margin-right: 4px; vertical-align: text-bottom;"></ha-icon>Offen${room.window_heating_should_stop ? ' (Heizstopp)' : ''}</span>
             ` : `
-              <span class="tado-badge"><ha-icon icon="mdi:window-closed-variant" style="--mdc-icon-size: 14px; margin-right: 4px; vertical-align: text-bottom;"></ha-icon>Zu</span>
+              <span class="tado-badge"><ha-icon icon="mdi:window-closed-variant" style="--mdc-icon-size: 14px; margin-right: 4px; vertical-align: text-bottom;"></ha-icon>${room.window_status_known ? 'Zu' : 'Nicht bestätigt'}</span>
             `}
             <button class="tado-btn-plan" data-action="open-schedule" data-entity="${room.entity_id}">
               📅 Zeitplan
@@ -2330,7 +2376,7 @@ class TaDiyPanel extends HTMLElement {
                   <td>${typeof r.current_temp === 'number' ? r.current_temp.toFixed(1) + ' °C' : '---'}</td>
                   <td>${typeof r.target_temp === 'number' ? r.target_temp.toFixed(1) + ' °C' : 'AUS'}</td>
                   <td>${r.trv_target ? r.trv_target + ' °C' : '---'}</td>
-                  <td>${r.window_open ? '🔴 Offen' : '🟢 Zu'}</td>
+                  <td>${r.window_open ? '🔴 Offen' : r.window_status_known ? '🟢 Zu' : 'Unbestätigt'}</td>
                   <td>${r.comfort_level || '---'}</td>
                   <td>${r.has_problem ? '⚠️ Störung' : (r.hvac_action === 'heating' ? '🔥 Heizt' : '🟢 Idle')}</td>
                 </tr>
@@ -2714,19 +2760,7 @@ class TaDiyPanel extends HTMLElement {
         e.stopPropagation();
         const entityId = btn.dataset.entity;
         const step = parseFloat(btn.dataset.step);
-        const room = this._rooms.find(r => r.entity_id === entityId);
-        if (room && typeof room.target_temp === 'number' && this._hass) {
-          const newTarget = Math.round((room.target_temp + step) * 2) / 2;
-          const clamped = Math.min(30.0, Math.max(5.0, newTarget));
-          try {
-            await this._hass.callService('climate', 'set_temperature', {
-              entity_id: entityId,
-              temperature: clamped
-            });
-          } catch (err) {
-            console.error('Failed to set temperature:', err);
-          }
-        }
+        this._stepRoomTemperature(entityId, step);
       });
     });
 

@@ -208,6 +208,7 @@ class DummyCoordinator:
         self.hass = MagicMock()
         self.hass.services.async_call = AsyncMock()
         self.async_request_refresh = AsyncMock()
+        self.async_save_overrides = AsyncMock()
         self.room_config = MagicMock()
         self.room_config.name = "Living Room"
         self.room_config.trv_entity_ids = ["climate.trv_1"]
@@ -235,6 +236,9 @@ class DummyCoordinator:
 
     def get_scheduled_target(self) -> float:
         return 21.0
+
+    def get_schedule_transition_hours(self) -> tuple[int, int]:
+        return 16, 17
 
     def get_override_timeout(self) -> str:
         return "next_block"
@@ -325,6 +329,42 @@ class TestClimateModeAndAction(unittest.TestCase):
 
         self.assertEqual(target, 5.0)
         self.assertTrue(enforce)
+
+    def test_frost_emergency_reports_heating_even_during_hub_off(self):
+        self.coord._hub_mode = "off"
+        self.coord.data.frost_emergency = True
+        self.coord.data.heating_active = True
+        self.assertEqual(self.entity.hvac_mode, HVACMode.HEAT)
+        self.assertEqual(self.entity.hvac_action, HVACAction.HEATING)
+
+    def test_temperature_request_uses_coordinator_and_keeps_room_degrees(self):
+        import asyncio
+
+        self.coord.schedule_engine = MagicMock()
+        self.coord.schedule_engine.get_next_schedule_change.return_value = None
+        self.coord.async_save_overrides = AsyncMock()
+        self.coord.hass.async_create_task.side_effect = lambda coroutine: coroutine.close()
+
+        asyncio.run(self.entity.async_set_temperature(temperature=20.5))
+
+        self.coord.hass.services.async_call.assert_not_awaited()
+        self.coord.async_request_refresh.assert_awaited_once()
+        self.assertEqual(
+            self.coord.override_manager.create_override.call_args.kwargs["override_temp"],
+            20.5,
+        )
+
+    def test_window_display_separates_observation_from_heating_stop(self):
+        self.coord.data.window_state = WindowState(
+            is_open=False,
+            raw_is_open=True,
+            heating_should_stop=False,
+            detection_method="contact_sensor",
+        )
+        attrs = self.entity.extra_state_attributes
+        self.assertTrue(attrs["window_open"])
+        self.assertFalse(attrs["window_heating_should_stop"])
+        self.assertEqual(attrs["window_detection_method"], "contact_sensor")
 
     def test_current_humidity_and_comfort_attributes(self):
         """Climate entity exposes humidity and comfort attributes for robust panel discovery (K-02)."""

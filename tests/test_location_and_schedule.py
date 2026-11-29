@@ -232,6 +232,61 @@ class TestHomeofficeScheduleLogic(unittest.TestCase):
                     (midnight, temperature),
                 )
 
+    def test_next_block_respects_friday_and_homeoffice_switches(self):
+        from custom_components.tadiy.core.schedule import ScheduleEngine
+
+        engine = ScheduleEngine()
+        engine.update_room_schedule("Wohnzimmer", self.schedule)
+        friday = datetime(2026, 11, 27, 14, 0)
+        wednesday = datetime(2026, 11, 25, 14, 0)
+        self.assertEqual(
+            engine.get_next_schedule_change(
+                "Wohnzimmer", "normal", friday, friday_weekend_start_hour=15,
+            ),
+            (friday.replace(hour=15), 22.0),
+        )
+        self.assertEqual(
+            engine.get_next_schedule_change(
+                "Wohnzimmer", "homeoffice", wednesday, homeoffice_end_hour=17,
+            ),
+            (wednesday.replace(hour=17), 21.5),
+        )
+
+    def test_schedule_api_validation_uses_real_time_and_temperature_ranges(self):
+        from custom_components.tadiy.schedule_storage import (
+            ScheduleStorageManager,
+            ScheduleUIBlock,
+        )
+
+        for impossible in ("08:60", "24:01", "08:00:00", None):
+            with self.subTest(time=impossible):
+                blocks = [
+                    ScheduleUIBlock("00:00", impossible, 18.0),
+                    ScheduleUIBlock("09:00", "24:00", 21.0),
+                ]
+                self.assertFalse(ScheduleStorageManager.validate_ui_blocks(blocks)[0])
+
+        valid = [
+            ScheduleUIBlock("9:00", "23:59", "21.5"),
+            ScheduleUIBlock("00:00", "09:00", "frost"),
+        ]
+        self.assertTrue(ScheduleStorageManager.validate_ui_blocks(valid)[0])
+        models = ScheduleStorageManager.ui_blocks_to_schedule_blocks(valid)
+        self.assertEqual([block.temperature for block in models], [21.5, "frost"])
+
+        for bad in (True, None, float("nan"), "0x14", 100):
+            with self.subTest(temperature=bad):
+                self.assertFalse(ScheduleStorageManager.validate_ui_blocks([
+                    ScheduleUIBlock("00:00", "24:00", bad),
+                ])[0])
+
+    def test_duplicate_schedule_start_rejected_for_persisted_data(self):
+        with self.assertRaisesRegex(ValueError, "must be unique"):
+            DaySchedule(SCHEDULE_TYPE_DAILY, [
+                ScheduleBlock(time(0, 0), 18.0),
+                ScheduleBlock(time(0, 0), 21.0),
+            ])
+
     def test_homeoffice_during_day(self):
         """During work hours on Wednesday (14:00), homeoffice schedule is active."""
         wednesday_14 = datetime(2026, 11, 11, 14, 0, 0)

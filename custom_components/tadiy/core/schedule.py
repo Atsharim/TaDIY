@@ -9,7 +9,7 @@ from typing import Any, Callable
 from homeassistant.util import dt as dt_util
 
 from ..const import DEFAULT_FROST_PROTECTION_TEMP, MODE_MANUAL, MODE_OFF
-from .schedule_model import RoomSchedule, ScheduleBlock
+from .schedule_model import DaySchedule, RoomSchedule, ScheduleBlock
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -186,35 +186,56 @@ class ScheduleEngine:
         if not room_schedule:
             return None
 
-        current_time = dt.time()
-        day_schedule = room_schedule.get_schedule_for_mode(
-            mode, dt, friday_weekend_start_hour, homeoffice_end_hour
-        ) or room_schedule.get_schedule_for_mode(
-            "normal", dt, friday_weekend_start_hour, homeoffice_end_hour
-        )
-        next_change = (
-            day_schedule.get_next_change(current_time) if day_schedule else None
-        )
+        day_start = dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        tomorrow = day_start + timedelta(days=1)
+        switches = {tomorrow}
+        if dt.weekday() == 4 and 0 <= friday_weekend_start_hour < 24:
+            switches.add(day_start.replace(hour=friday_weekend_start_hour))
+        if dt.weekday() < 5 and 0 <= homeoffice_end_hour < 24:
+            switches.add(day_start.replace(hour=homeoffice_end_hour))
 
-        if next_change and next_change[0] > current_time:
-            next_time, next_temp = next_change
-        else:
-            dt = (dt + timedelta(days=1)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            tomorrow_schedule = room_schedule.get_schedule_for_mode(
-                mode, dt, friday_weekend_start_hour, homeoffice_end_hour
+        def plan_at(when: datetime) -> DaySchedule | None:
+            return room_schedule.get_schedule_for_mode(
+                mode, when, friday_weekend_start_hour, homeoffice_end_hour
             ) or room_schedule.get_schedule_for_mode(
-                "normal", dt, friday_weekend_start_hour, homeoffice_end_hour
+                "normal", when, friday_weekend_start_hour, homeoffice_end_hour
             )
-            if not tomorrow_schedule or not tomorrow_schedule.blocks:
-                return None
-            first_block = tomorrow_schedule.blocks[0]
-            next_time, next_temp = first_block.start_time, first_block.temperature
 
-        next_dt = dt.replace(
-            hour=next_time.hour, minute=next_time.minute, second=0, microsecond=0
-        )
+        cursor = dt
+        active_plan = plan_at(cursor)
+        for boundary in sorted(switches):
+            if boundary <= dt:
+                continue
+
+            if active_plan:
+                next_change = active_plan.get_next_change(cursor.time())
+                if next_change and next_change[0] > cursor.time():
+                    next_time, next_temp = next_change
+                    next_dt = cursor.replace(
+                        hour=next_time.hour,
+                        minute=next_time.minute,
+                        second=0,
+                        microsecond=0,
+                    )
+                    if next_dt < boundary:
+                        break
+
+            boundary_plan = plan_at(boundary)
+            if (
+                boundary_plan
+                and boundary_plan.blocks
+                and (boundary == tomorrow or boundary_plan is not active_plan)
+            ):
+                next_dt = boundary
+                next_temp = boundary_plan.get_temperature(
+                    boundary.time(), self._frost_protection_temp
+                )
+                break
+            if boundary_plan is not active_plan:
+                cursor = boundary
+                active_plan = boundary_plan
+        else:
+            return None
 
         # Resolve special temps
         if isinstance(next_temp, str):

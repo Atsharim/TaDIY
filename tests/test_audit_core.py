@@ -44,7 +44,9 @@ def _install_stubs():
             pass
 
         class Context:
-            pass
+            def __init__(self):
+                self.id = str(id(self))
+                self.parent_id = None
 
         def callback(fn):
             return fn
@@ -66,7 +68,9 @@ def _install_stubs():
         if not hasattr(ha_core, "Context"):
 
             class Context:
-                pass
+                def __init__(self):
+                    self.id = str(id(self))
+                    self.parent_id = None
 
             ha_core.Context = Context
         if not hasattr(ha_core, "callback"):
@@ -589,6 +593,17 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
         self.assertEqual(coord.global_offset_step, 1.5)
         self.assertTrue(coord.window_neighbor_setback_enabled)
 
+    def test_invalid_persisted_temperature_step_falls_back(self):
+        from custom_components.tadiy.core.room import RoomConfig
+
+        for step in (0.0, -0.5, float("nan"), float("inf"), None, True):
+            with self.subTest(step=step):
+                config = RoomConfig(
+                    name="Living room", trv_entity_ids=["climate.thermostat"],
+                    main_temp_sensor_id="", target_temp_step=step,
+                )
+                self.assertEqual(config.target_temp_step, 0.5)
+
     def test_room_config_min_max_temp_properties(self):
         """Test RoomConfig min_temp and max_temp properties exist and return floats."""
         from custom_components.tadiy.core.room import RoomConfig
@@ -743,6 +758,209 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
         self.assertEqual(last_cmd["hvac_mode"], "heat")
         self.assertEqual(last_cmd["temperature"], 21.0)
 
+    def test_queued_shutdown_is_not_discarded_during_heating_command(self):
+        from custom_components.tadiy.core.trv_manager import TrvManager
+        import homeassistant.util.dt as dt_util
+
+        manager = TrvManager(MagicMock())
+
+        async def run():
+            started = asyncio.Event()
+            resume = asyncio.Event()
+            calls = []
+
+            async def apply(target, should_heat, *, safety_override):
+                calls.append((target, should_heat, safety_override))
+                manager._last_command_time = dt_util.utcnow()
+                if should_heat:
+                    started.set()
+                    await resume.wait()
+                return True
+
+            manager._apply_target_locked = apply
+            await manager.apply_target(12, False, safety_override=True)
+            heating = asyncio.create_task(manager.apply_target(21, True))
+            await started.wait()
+            shutdown = asyncio.create_task(
+                manager.apply_target(12, False, safety_override=True)
+            )
+            await asyncio.sleep(0)
+            resume.set()
+            await asyncio.gather(heating, shutdown)
+            self.assertEqual(calls, [(12, False, True), (21, True, False), (12, False, True)])
+
+        asyncio.run(run())
+
+    def test_unavailable_trv_does_not_cache_a_successful_shutdown(self):
+        from custom_components.tadiy.core.room import RoomConfig
+        from custom_components.tadiy.core.trv_manager import TrvManager
+
+        coord = MagicMock()
+        coord.hub_coordinator = None
+        coord.room_config = RoomConfig(
+            name="Living room",
+            trv_entity_ids=["climate.thermostat"],
+            main_temp_sensor_id=None,
+            use_hvac_off_for_low_temp=False,
+        )
+        coord.hass.services.async_call = AsyncMock()
+        coord.hass.states.get.side_effect = [
+            MagicMock(state="unavailable"),
+            MagicMock(state="heat", attributes={"temperature": 21.0, "hvac_modes": ["heat"]}),
+        ]
+        manager = TrvManager(coord)
+        manager.get_trv_profile = MagicMock()
+
+        async def run():
+            await manager.apply_target(12, False, safety_override=True)
+            coord.hass.services.async_call.assert_not_awaited()
+            await manager.apply_target(12, False, safety_override=True)
+
+        asyncio.run(run())
+        coord.hass.services.async_call.assert_awaited_once()
+
+    def test_emergency_frost_heat_overrides_normal_hvac_off_cutoff(self):
+        from custom_components.tadiy.core.room import RoomConfig
+        from custom_components.tadiy.core.trv_manager import TrvManager
+
+        coord = MagicMock()
+        trv = "climate.thermostat"
+        coord.room_config = RoomConfig(
+            name="Living room", trv_entity_ids=[trv], main_temp_sensor_id=None,
+            use_hvac_off_for_low_temp=True,
+        )
+        coord.hub_coordinator.get_frost_protection_temp.return_value = 12.0
+        coord.hass.services.async_call = AsyncMock()
+        coord.hass.states.get.return_value = MagicMock(
+            state="off", attributes={
+                "temperature": 12.0, "current_temperature": 4.0, "hvac_modes": ["heat", "off"]
+            },
+        )
+        coord.get_current_temperature.return_value = 4.5
+        mgr = TrvManager(coord)
+
+        asyncio.run(mgr.apply_target(10.0, should_heat=True, safety_override=True))
+        self.assertEqual(mgr.get_last_commanded(trv)["hvac_mode"], "heat")
+        self.assertEqual(mgr.get_last_commanded(trv)["temperature"], 10.0)
+        coord.calibration_manager.get_calibrated_target.assert_not_called()
+
+    def test_safety_target_bypasses_firmware_lockout(self):
+        from custom_components.tadiy.core.room import RoomConfig
+        from custom_components.tadiy.core.trv_manager import TrvManager
+
+        coord = MagicMock()
+        trv = "climate.thermostat"
+        coord.room_config = RoomConfig(
+            name="Living room", trv_entity_ids=[trv], main_temp_sensor_id=None, use_hvac_off_for_low_temp=False
+        )
+        coord.hub_coordinator = None
+        coord.hass.services.async_call = AsyncMock()
+        coord.hass.states.get.return_value = MagicMock(
+            state="heat", attributes={"temperature": 21.0, "hvac_modes": ["heat"]}
+        )
+        mgr = TrvManager(coord)
+        mgr.set_lockout(trv, 12.0)
+
+        async def run():
+            await mgr.apply_target(12.0, should_heat=False)
+            coord.hass.services.async_call.assert_not_awaited()
+            await mgr.apply_target(12.0, should_heat=False, safety_override=True)
+
+        asyncio.run(run())
+        self.assertEqual(mgr.get_last_commanded(trv)["temperature"], 12.0)
+        self.assertTrue(mgr.is_locked_out(trv))
+        coord.hass.services.async_call.assert_awaited_once()
+
+    def test_offset_deadline_survives_hub_restart(self):
+        from unittest.mock import patch
+        from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+
+        hass = MagicMock()
+        hass.data = {}
+        entry = MagicMock(entry_id="test_hub", data={}, options={})
+        original = TaDIYHubCoordinator(hass, entry, {})
+        original.async_update_listeners = MagicMock()
+        original.async_request_refresh = AsyncMock()
+        original.schedule_store.async_save = AsyncMock()
+        now = datetime(2026, 11, 29, 14, tzinfo=timezone.utc)
+
+        with patch("custom_components.tadiy.coordinator.dt_util.utcnow", return_value=now):
+            asyncio.run(original.async_set_global_offset(1.5, "duration", 2))
+        storage = original.schedule_store.async_save.call_args.args[0]
+
+        restored = TaDIYHubCoordinator(hass, entry, {})
+        restored.schedule_store.async_load = AsyncMock(return_value=storage)
+        with patch("custom_components.tadiy.coordinator.dt_util.utcnow", return_value=now + timedelta(hours=1)):
+            asyncio.run(restored.async_load_schedules())
+            restored._update_global_settings()
+            self.assertEqual(restored.global_offset_until, now + timedelta(hours=2))
+            self.assertEqual(restored.get_room_global_offset("room"), 1.5)
+
+        expired = TaDIYHubCoordinator(hass, entry, {})
+        expired.schedule_store.async_load = AsyncMock(return_value=storage)
+        with patch("custom_components.tadiy.coordinator.dt_util.utcnow", return_value=now + timedelta(hours=3)):
+            asyncio.run(expired.async_load_schedules())
+            self.assertEqual(expired.get_room_global_offset("room"), 0.0)
+
+    def test_next_block_offset_does_not_restart_an_expired_room(self):
+        from unittest.mock import patch
+        from custom_components.tadiy.coordinator import TaDIYHubCoordinator
+
+        hass = MagicMock()
+        hass.data = {}
+        entry = MagicMock(entry_id="test_hub", data={}, options={})
+        hub = TaDIYHubCoordinator(hass, entry, {})
+        now = datetime(2026, 11, 29, 14, tzinfo=timezone.utc)
+        saved = {"hub": {"global_offset": {
+            "temperature": 1.5, "mode": "next_block", "duration_hours": 2,
+            "room_until": {
+                "old": (now - timedelta(hours=1)).isoformat(),
+                "active": (now + timedelta(hours=1)).isoformat(),
+            },
+        }}}
+        hub.schedule_store.async_load = AsyncMock(return_value=saved)
+        with patch("custom_components.tadiy.coordinator.dt_util.utcnow", return_value=now):
+            asyncio.run(hub.async_load_schedules())
+            self.assertEqual(hub.get_room_global_offset("old"), 0.0)
+            self.assertEqual(hub.get_room_global_offset("active"), 1.5)
+
+    def test_persisted_room_off_and_hold_ignore_override_from_older_hub_mode(self):
+        from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+        from custom_components.tadiy.core.override import OverrideRecord
+
+        hass = MagicMock()
+        hass.data = {}
+        entry = MagicMock(entry_id="test_room", data={}, options={})
+        hub = MagicMock()
+        now = datetime(2026, 11, 29, 14, tzinfo=timezone.utc)
+        hub.mode_changed_at = now
+        hub.global_settings = {}
+        room_config = {"name": "Room", "trv_entities": ["climate.trv"]}
+        original = TaDIYRoomCoordinator(hass, entry, room_config, hub)
+        original.override_store.async_save = AsyncMock()
+        original.set_manual_room_off(True)
+        original.manual_hold_target = 21.5
+        original.override_manager._overrides["climate.trv"] = OverrideRecord(
+            "climate.trv", now - timedelta(seconds=1), 21.0, 25.0, "never", None
+        )
+        asyncio.run(original.async_save_overrides())
+        storage = original.override_store.async_save.call_args.args[0]
+        restored = TaDIYRoomCoordinator(hass, entry, room_config, hub)
+        restored.override_store.async_load = AsyncMock(return_value=storage)
+        asyncio.run(restored.async_load_overrides())
+        self.assertTrue(restored.is_manual_room_off())
+        self.assertEqual(restored.manual_hold_target, 21.5)
+        self.assertIsNone(restored.override_manager.get_active_override())
+
+    def test_interrupted_valve_cycle_is_not_replayed_on_restore(self):
+        from custom_components.tadiy.core.valve_protection import ValveProtectionState
+
+        started = datetime(2026, 11, 29, 14, tzinfo=timezone.utc)
+        active = ValveProtectionState(cycling_active=True, cycle_phase="opening", cycle_started=started)
+        restored = ValveProtectionState.from_dict(active.to_dict())
+        self.assertFalse(restored.cycling_active)
+        self.assertEqual(restored.last_cycle, started)
+
     def test_homeoffice_stale_startup_resets_to_normal(self):
         """When hub starts up with homeoffice from an earlier day or without start date, it resets to normal."""
         from datetime import date
@@ -849,6 +1067,96 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
                 self.assertTrue(data.override_active)
                 self.assertEqual(data.target_temperature, 20.0)
                 self.assertIn(expected, data.target_source)
+
+    def test_calibrated_trv_step_down_reduces_the_room_target(self):
+        from types import SimpleNamespace
+        from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+
+        hass = MagicMock()
+        hass.async_create_task.side_effect = lambda coroutine: coroutine.close()
+        entry = MagicMock(entry_id="test_room", data={}, options={})
+        coord = TaDIYRoomCoordinator(hass, entry, {
+            "name": "Essbereich",
+            "trv_entities": ["climate.trv"],
+        })
+        coord._commanded_target = 21.0
+        coord._last_trv_targets["climate.trv"] = 25.8
+        coord.get_hub_mode = MagicMock(return_value="manual")
+        coord.trv_manager.is_own_context = MagicMock(return_value=False)
+        coord.trv_manager.get_last_commanded = MagicMock(return_value={"temperature": 25.8})
+        event = SimpleNamespace(context=None, data={
+            "entity_id": "climate.trv",
+            "old_state": SimpleNamespace(attributes={"temperature": 25.8}),
+            "new_state": SimpleNamespace(attributes={"temperature": 25.3}),
+        })
+
+        coord._handle_trv_state_change(event)
+
+        self.assertEqual(coord.override_manager.get_active_override().override_temp, 20.5)
+
+    def test_window_fallback_uses_raw_readings_when_contact_is_unavailable(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from custom_components.tadiy.core.sensor_manager import SensorManager
+
+        coord = MagicMock()
+        coord.room_config.main_temp_sensor_id = "sensor.room"
+        coord.room_config.trv_entity_ids = []
+        coord.room_config.window_sensor_ids = ["binary_sensor.window"]
+        states = {
+            "sensor.room": SimpleNamespace(state="18.0"),
+            "binary_sensor.window": SimpleNamespace(state="unavailable"),
+        }
+        coord.hass.states.get.side_effect = states.get
+        manager = SensorManager(coord)
+        with patch(
+            "custom_components.tadiy.core.sensor_manager._time.monotonic",
+            side_effect=[0, 30, 60, 90],
+        ):
+            manager.get_fused_temperature()
+            manager.update_temp_drop_detection(manager.window_temperature)
+            states["sensor.room"].state = "21.0"
+            manager.get_fused_temperature()
+            manager.update_temp_drop_detection(manager.window_temperature)
+            states["sensor.room"].state = "20.4"
+            for _ in range(2):
+                manager.get_fused_temperature()
+                manager.update_temp_drop_detection(manager.window_temperature)
+
+        self.assertTrue(manager.is_window_open())
+        self.assertEqual(manager.window_detection_method, "temperature_drop")
+        states["binary_sensor.window"].state = "off"
+        self.assertFalse(manager.is_window_open())
+        self.assertEqual(manager.window_detection_method, "contact_sensor")
+
+    def test_nonadjacent_open_window_applies_house_setback_without_coupling_boost(self):
+        from custom_components.tadiy.coordinator import TaDIYRoomCoordinator
+
+        hass = MagicMock()
+        hass.async_create_task.side_effect = lambda coroutine: coroutine.close()
+        entry = MagicMock(entry_id="test_room", data={}, options={})
+        coord = TaDIYRoomCoordinator(hass, entry, {
+            "name": "Essbereich",
+            "trv_entities": ["climate.trv"],
+        })
+        coord.room_config.adjacent_rooms = ["Wohnbereich"]
+        coord.room_config.use_room_coupling = True
+        hub = MagicMock()
+        hub.global_settings = {}
+        hub.window_neighbor_setback_enabled = True
+        hub.window_house_setback_delta = 1.0
+        hub.global_offset_temp = 0.0
+        hub.get_room_global_offset.return_value = 0.0
+        hub.is_any_window_open.return_value = True
+        hub.is_adjacent_window_open.return_value = False
+        hub.room_coupling_manager.get_coupling_adjustment.return_value = 2.0
+        coord.hub_coordinator = hub
+        coord.get_hub_mode = MagicMock(return_value="normal")
+        coord.schedule_engine = MagicMock()
+        coord.schedule_engine.get_target_temperature.return_value = 21.0
+
+        self.assertEqual(coord.get_scheduled_target(), 20.0)
+        self.assertTrue(coord._house_window_open)
 
     def test_get_scheduled_target_does_not_reduce_target_by_overshoot(self):
         """Overshoot compensation must not reduce the room target temperature (Sollwert)."""

@@ -154,7 +154,12 @@ class RoomOrchestrator:
                 return active_override_target, True
             # Otherwise, hold last commanded temperature as baseline so TRVs don't drift
             # Fall back to scheduled target if no prior command, then 20°C
-            baseline = self.coordinator._commanded_target or scheduled_target or 20.0
+            baseline = (
+                getattr(self.coordinator, "manual_hold_target", None)
+                or self.coordinator._commanded_target
+                or scheduled_target
+                or 20.0
+            )
             self.coordinator.debug(
                 "rooms",
                 "Target: Manual mode - holding baseline %.1f°C (no active override)",

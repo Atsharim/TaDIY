@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import logging
 from datetime import datetime
 from typing import Any
@@ -56,6 +57,7 @@ class TrvManager:
 
         # Context for echo detection
         self._last_command_context: Context | None = None
+        self._recent_command_context_ids: deque[str] = deque(maxlen=32)
 
         # Track last commanded state per TRV for drift detection
         self._last_commanded: dict[str, dict[str, Any]] = {}
@@ -64,6 +66,7 @@ class TrvManager:
         # Track the last *applied* target/mode to skip redundant commands
         self._last_applied_target: float | None = None
         self._last_applied_should_heat: bool | None = None
+        self._last_applied_safety_override = False
 
         # Cached TRV profiles (detected once, reused)
         self._trv_profiles: dict[str, TRVProfile] = {}
@@ -78,10 +81,11 @@ class TrvManager:
             self.coordinator.debug("trv", message, *args)
 
     def is_own_context(self, context: Context | None) -> bool:
-        """Check if event context matches our last command (echo detection)."""
-        if context is None or self._last_command_context is None:
-            return False
-        return context.id == self._last_command_context.id
+        """Recognize delayed replies to recent command batches."""
+        return context is not None and (
+            context.id in self._recent_command_context_ids
+            or context.parent_id in self._recent_command_context_ids
+        )
 
     def set_lockout(self, trv_id: str, target: float) -> None:
         """Lock out a TRV from re-sending the same target (firmware revert protection).
@@ -162,43 +166,51 @@ class TrvManager:
         }
 
     async def apply_target(
-        self, target: float, should_heat: bool | None = None
+        self,
+        target: float,
+        should_heat: bool | None = None,
+        *,
+        safety_override: bool = False,
     ) -> None:
         """Apply target temperature and HVAC mode to all TRVs.
 
         Skips redundant commands when target and mode are unchanged,
         and enforces a minimum interval between command batches.
         """
-        # Skip if nothing changed since last apply
-        if (
-            self._last_applied_target is not None
-            and abs(target - self._last_applied_target) < 0.1
-            and self._last_applied_should_heat == should_heat
-        ):
-            # Enforce minimum interval even for "same" state
-            if self._last_command_time is not None:
-                elapsed = (dt_util.utcnow() - self._last_command_time).total_seconds()
-                if elapsed < MIN_COMMAND_INTERVAL_SECONDS:
-                    self._debug(
-                        "Skipping redundant command (target=%.1f, heat=%s, %ds ago)",
-                        target,
-                        should_heat,
-                        int(elapsed),
-                    )
-                    return
-
-        # Acquire lock to prevent concurrent TRV updates
         async with self._update_lock:
-            await self._apply_target_locked(target, should_heat)
+            # Skip if nothing changed since last apply
+            if (
+                self._last_applied_target is not None
+                and abs(target - self._last_applied_target) < 0.1
+                and self._last_applied_should_heat == should_heat
+                and self._last_applied_safety_override == safety_override
+            ):
+                # Enforce minimum interval even for "same" state
+                if self._last_command_time is not None:
+                    elapsed = (
+                        dt_util.utcnow() - self._last_command_time
+                    ).total_seconds()
+                    if elapsed < MIN_COMMAND_INTERVAL_SECONDS:
+                        self._debug(
+                            "Skipping redundant command (target=%.1f, heat=%s, %ds ago)",
+                            target,
+                            should_heat,
+                            int(elapsed),
+                        )
+                        return
 
-        # Track what we applied
-        self._last_applied_target = target
-        self._last_applied_should_heat = should_heat
+            applied = await self._apply_target_locked(
+                target, should_heat, safety_override=safety_override
+            )
+            self._last_applied_target = target if applied else None
+            self._last_applied_should_heat = should_heat
+            self._last_applied_safety_override = safety_override
 
     async def _apply_target_locked(
-        self, target: float, should_heat: bool | None
-    ) -> None:
-        """Internal method to apply target (must be called with lock held)."""
+        self, target: float, should_heat: bool | None, *, safety_override: bool = False
+    ) -> bool:
+        """Apply a batch and report whether an eligible device needs a retry."""
+        applied = True
         config = self.coordinator.room_config
         frost_temp = (
             self.coordinator.hub_coordinator.get_frost_protection_temp()
@@ -208,6 +220,7 @@ class TrvManager:
 
         # Create new context for this command batch (for echo detection)
         self._last_command_context = Context()
+        self._recent_command_context_ids.append(self._last_command_context.id)
         self._last_command_time = dt_util.utcnow()
 
         trv_count = len(config.trv_entity_ids)
@@ -224,7 +237,7 @@ class TrvManager:
             try:
                 # Firmware revert lockout: only suppress the SAME target
                 # that caused the loop. New targets (window/schedule) go through.
-                if trv_id in self._locked_out_trvs:
+                if not safety_override and trv_id in self._locked_out_trvs:
                     lockout_target = self._locked_out_trvs[trv_id]
                     if abs(target - lockout_target) < 1.0:
                         self._debug(
@@ -244,7 +257,8 @@ class TrvManager:
                     )
 
                 state = self.hass.states.get(trv_id)
-                if not state:
+                if not state or state.state in ("unavailable", "unknown"):
+                    applied = False
                     _LOGGER.warning("TRV %s: State unavailable, skipping", trv_id)
                     self._debug("%s: SKIPPED - state unavailable", trv_id)
                     continue
@@ -278,7 +292,9 @@ class TrvManager:
                 # Determine desired HVAC mode
                 if config.use_hvac_off_for_low_temp:
                     # User wants to use HVAC "off" mode to stop heating
-                    if trv_target <= frost_temp:
+                    if safety_override and should_heat is True:
+                        desired_hvac = "heat"
+                    elif trv_target <= frost_temp:
                         desired_hvac = "off"
                     elif should_heat is not None:
                         desired_hvac = "heat" if should_heat else "off"
@@ -342,6 +358,7 @@ class TrvManager:
                 # Only apply calibration when actively heating (should_heat is not False)
                 if (
                     should_heat is not False
+                    and not safety_override
                     and room_temp
                     and trv_temp
                     and hasattr(self.coordinator, "calibration_manager")
@@ -442,8 +459,11 @@ class TrvManager:
                     )
 
             except Exception as err:
+                applied = False
                 _LOGGER.error("Failed to apply target to TRV %s: %s", trv_id, err)
                 self._debug("%s: ERROR - %s", trv_id, err)
+
+        return applied
 
     def check_drift(
         self, trv_id: str, current_temp: float | None, current_mode: str

@@ -11,6 +11,7 @@ from homeassistant.util import dt as dt_util
 from ..const import (
     DEFAULT_AWAY_TEMPERATURE,
     DEFAULT_HEATING_RATE,
+    DEFAULT_TARGET_TEMP_STEP,
     DEFAULT_TRV_MAX_TEMP,
     DEFAULT_TRV_MIN_TEMP,
     DEFAULT_WINDOW_CLOSE_TIMEOUT,
@@ -49,7 +50,9 @@ class RoomConfig:
         None  # Room override timeout mode, None = use hub setting
     )
     hysteresis: float = 0.3  # Temperature deadband in °C
-    target_temp_step: float = 0.5  # Minimum temp change before TRV command
+    target_temp_step: float = (
+        DEFAULT_TARGET_TEMP_STEP  # Minimum temp change before TRV command
+    )
     use_pid_control: bool = False  # PID controller disabled by default
     pid_kp: float = 0.5  # Proportional gain
     pid_ki: float = 0.01  # Integral gain
@@ -92,6 +95,12 @@ class RoomConfig:
             raise ValueError("Room name cannot be empty")
         if not self.trv_entity_ids:
             raise ValueError("Room {} must have at least one TRV".format(self.name))
+        if (
+            not isinstance(self.target_temp_step, (int, float))
+            or isinstance(self.target_temp_step, bool)
+            or not 0.1 <= self.target_temp_step <= 1.0
+        ):
+            self.target_temp_step = DEFAULT_TARGET_TEMP_STEP
         # Note: main_temp_sensor_id is optional - TRVs can report their own temperature
         if self.window_open_timeout < 0:
             raise ValueError(
@@ -216,6 +225,7 @@ class RoomData:
     decision_time: datetime | None = None
     active_temp_sensor: str | None = None
     sensor_fallback_active: bool = False
+    frost_emergency: bool = False
 
     def __post_init__(self) -> None:
         """Validate data after initialization."""
@@ -232,7 +242,9 @@ class RoomData:
     @property
     def is_heating_blocked(self) -> bool:
         """Check if heating is blocked by any condition."""
-        return self.window_state.heating_should_stop or self.hvac_mode == "off"
+        return not self.frost_emergency and (
+            self.window_state.heating_should_stop or self.hvac_mode == "off"
+        )
 
     @property
     def temperature_delta(self) -> float | None:
@@ -273,6 +285,7 @@ class RoomData:
             "heating_active": self.heating_active,
             "heating_rate": self.heating_rate,
             "is_heating_blocked": self.is_heating_blocked,
+            "frost_emergency": self.frost_emergency,
             "temperature_delta": self.temperature_delta,
             "is_heating_needed": self.is_heating_needed,
             "safety_problem_active": self.safety_problem_active,

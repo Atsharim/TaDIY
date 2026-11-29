@@ -92,23 +92,9 @@ class DaySchedule:
         if self.blocks[0].start_time != time(0, 0):
             raise ValueError("First block must start at 00:00")
 
-        # Check for gaps between blocks
-        for i in range(len(self.blocks) - 1):
-            current_end = self._next_block_time(self.blocks[i].start_time, i)
-            next_start = self.blocks[i + 1].start_time
-
-            if current_end != next_start:
-                raise ValueError(
-                    "Gap detected between {} and {}. Blocks must be continuous.".format(
-                        current_end, next_start
-                    )
-                )
-
-    def _next_block_time(self, current: time, index: int) -> time:
-        """Calculate when the next block should start."""
-        if index < len(self.blocks) - 1:
-            return self.blocks[index + 1].start_time
-        return time(0, 0)
+        for previous, current in zip(self.blocks, self.blocks[1:]):
+            if previous.start_time >= current.start_time:
+                raise ValueError("Schedule block start times must be unique")
 
     def get_temperature(
         self, current_time: time, frost_protection_temp: float

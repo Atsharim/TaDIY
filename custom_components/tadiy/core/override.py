@@ -62,12 +62,12 @@ class OverrideRecord:
         """Create from dictionary."""
         return cls(
             entity_id=data["entity_id"],
-            started_at=datetime.fromisoformat(data["started_at"]),
+            started_at=dt_util.as_utc(datetime.fromisoformat(data["started_at"])),
             scheduled_temp=data["scheduled_temp"],
             override_temp=data["override_temp"],
             timeout_mode=data["timeout_mode"],
             expires_at=(
-                datetime.fromisoformat(data["expires_at"])
+                dt_util.as_utc(datetime.fromisoformat(data["expires_at"]))
                 if data.get("expires_at")
                 else None
             ),
@@ -289,6 +289,6 @@ class OverrideManager:
             try:
                 override = OverrideRecord.from_dict(override_data)
                 manager._overrides[entity_id] = override
-            except (KeyError, ValueError) as err:
+            except (KeyError, TypeError, ValueError) as err:
                 _LOGGER.warning("Failed to load override for %s: %s", entity_id, err)
         return manager

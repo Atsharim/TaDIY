@@ -29,6 +29,8 @@ class WindowState:
     heating_should_stop: bool = False
     timeout_active: bool = False
     timeout_ends_at: datetime | None = None
+    raw_is_open: bool | None = None
+    detection_method: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary."""
@@ -119,6 +121,8 @@ class WindowDetector:
                 last_change=now,
                 heating_should_stop=raw_state.is_open,
                 timeout_active=False,
+                raw_is_open=raw_state.is_open,
+                detection_method=raw_state.detection_method,
             )
             self._last_raw_is_open = raw_state.is_open
             self._state_changed_at = now
@@ -209,6 +213,8 @@ class WindowDetector:
             self._current_state.timeout_active = True
             self._current_state.timeout_ends_at = None
 
+        self._current_state.raw_is_open = raw_state.is_open
+        self._current_state.detection_method = raw_state.detection_method
         return self._current_state
 
     def reset(self) -> None:
