@@ -354,28 +354,46 @@ class TrvManager:
                 # Get configured step size
                 temp_step = config.target_temp_step
 
-                # Apply calibration if we have both sensors and calibration_manager
-                # Only apply calibration when actively heating (should_heat is not False)
+                # Apply calibration consistently to avoid spikes when sensors drop out
+                # or when switching between heating and idle on temperature-controlled TRVs.
+                cal_mgr = getattr(self.coordinator, "calibration_manager", None)
                 if (
-                    should_heat is not False
-                    and not safety_override
-                    and room_temp
-                    and trv_temp
-                    and hasattr(self.coordinator, "calibration_manager")
+                    not safety_override
+                    and cal_mgr is not None
+                    and hasattr(cal_mgr, "get_calibrated_target")
                 ):
-                    calibrated = (
-                        self.coordinator.calibration_manager.get_calibrated_target(
-                            trv_id,
-                            trv_target,
-                            room_temp,
-                            trv_temp,
-                            max_temp=config.max_temp
-                            if hasattr(config, "max_temp")
-                            else 30.0,
-                            min_step=temp_step,
-                        )
+                    raw_cal = cal_mgr.get_calibrated_target(
+                        trv_id,
+                        trv_target,
+                        room_temp if should_heat is not False else None,
+                        trv_temp if should_heat is not False else None,
+                        max_temp=config.max_temp
+                        if isinstance(getattr(config, "max_temp", None), (int, float))
+                        else 30.0,
+                        min_step=temp_step,
                     )
-                    calibration_offset = calibrated - trv_target
+                    if isinstance(raw_cal, (int, float)):
+                        calibrated = float(raw_cal)
+                        if (
+                            should_heat is True
+                            and isinstance(room_temp, (int, float))
+                            and isinstance(trv_temp, (int, float))
+                        ):
+                            deficit = trv_target - room_temp
+                            if deficit >= 1.5:
+                                calibrated = max(calibrated, trv_temp + 2.5)
+                            elif deficit >= 0.5:
+                                calibrated = max(calibrated, trv_temp + 1.5)
+                            elif deficit > 0.1:
+                                calibrated = max(calibrated, trv_temp + 1.0)
+                        elif (
+                            should_heat is False
+                            and desired_hvac == "heat"
+                            and isinstance(trv_temp, (int, float))
+                        ):
+                            # Close temperature-controlled TRV gently without dropping to uncalibrated room target
+                            calibrated = min(calibrated, trv_temp - 1.0)
+                        calibration_offset = calibrated - trv_target
 
                 # Clamp calibrated target to TRV hardware limits
                 trv_min = self.coordinator.room_config.trv_min_temp
@@ -419,7 +437,7 @@ class TrvManager:
                     or abs(float(current_temp) - calibrated) >= temp_step
                 )
 
-                if temp_changed:
+                if temp_changed and desired_hvac != "off":
                     self._debug(
                         "%s: SET TEMP %.1f -> %.1f | HVAC: %s | Room: %.1f | TRV: %.1f",
                         trv_id,

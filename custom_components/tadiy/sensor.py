@@ -710,6 +710,24 @@ class TaDIYBatteryStatusSensor(CoordinatorEntity, SensorEntity):
             else:
                 dev_type = "sensor"
 
+            trv_current_temp = None
+            trv_target_temp = None
+            trv_hvac_action = None
+            if state and dev_type == "trv":
+                raw_cur = state.attributes.get("current_temperature")
+                raw_tgt = state.attributes.get("temperature")
+                trv_hvac_action = state.attributes.get("hvac_action")
+                try:
+                    if raw_cur is not None:
+                        trv_current_temp = round(float(raw_cur), 1)
+                except (ValueError, TypeError):
+                    pass
+                try:
+                    if raw_tgt is not None:
+                        trv_target_temp = round(float(raw_tgt), 1)
+                except (ValueError, TypeError):
+                    pass
+
             attributes["device_details"].append(
                 {
                     "entity_id": entity_id,
@@ -718,6 +736,9 @@ class TaDIYBatteryStatusSensor(CoordinatorEntity, SensorEntity):
                     "battery": bat_lvl,
                     "is_low": is_low,
                     "is_offline": is_offline,
+                    "current_temperature": trv_current_temp,
+                    "target_temperature": trv_target_temp,
+                    "hvac_action": trv_hvac_action,
                 }
             )
 

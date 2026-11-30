@@ -1671,11 +1671,14 @@ class TaDiyPanel extends HTMLElement {
                   (d.type === 'temp' ? '🌡️' :
                   (d.name && (d.name.toLowerCase().includes('tür') || d.name.toLowerCase().includes('tuer')) ? '<ha-icon icon="mdi:door-closed" style="--mdc-icon-size: 14px; vertical-align: text-bottom; margin-right: 2px;"></ha-icon>' :
                   (d.name && (d.name.toLowerCase().includes('fenster') || d.name.toLowerCase().includes('window')) ? '<ha-icon icon="mdi:window-closed-variant" style="--mdc-icon-size: 14px; vertical-align: text-bottom; margin-right: 2px;"></ha-icon>' : '📡'))))));
+                const tempInfo = (d.type === 'trv' && (d.current_temperature !== null && d.current_temperature !== undefined))
+                  ? `Ist: ${Number(d.current_temperature).toFixed(1)} °C${(d.target_temperature !== null && d.target_temperature !== undefined) ? ` → Ziel: ${Number(d.target_temperature).toFixed(1)} °C` : ''}${d.hvac_action ? ` (${d.hvac_action})` : ''} · `
+                  : '';
                 return `
                 <div class="detail-row" style="padding-left: 8px; font-size: 11px;">
                   <span class="detail-label">${devIcon} ${d.name}:</span>
                   <span class="detail-value ${d.is_offline ? 'text-danger' : (d.is_low ? 'text-warning' : '')}">
-                    ${d.is_offline ? '⚠️ Offline' : (d.battery !== null && d.battery !== undefined ? d.battery + '%' : 'Online')}
+                    ${tempInfo}${d.is_offline ? '⚠️ Offline' : (d.battery !== null && d.battery !== undefined ? d.battery + '%' : 'Online')}
                   </span>
                 </div>
               `;}).join('')}
@@ -3084,6 +3087,11 @@ class TaDiyPanel extends HTMLElement {
         try {
           saveRoomBtn.textContent = '⏳ Wird gespeichert...';
           await this._hass.callService('tadiy', 'set_room_config', serviceData);
+          const savedRoom = this._rooms.find(r => r.entity_id === roomId);
+          if (savedRoom) {
+            savedRoom.adjacent_rooms = checkedAdjRooms;
+            savedRoom.use_room_coupling = !!serviceData.use_room_coupling;
+          }
           this._isFormDirty = false;
           saveRoomBtn.textContent = '✅ Gespeichert!';
           setTimeout(() => {

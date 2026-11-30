@@ -20,8 +20,9 @@ DEFAULT_TRV_OFFSET = 0.0  # Only used in manual mode
 MIN_TRV_OFFSET = -10.0
 MAX_TRV_OFFSET = 10.0
 
-# Auto-calibration smoothing
-DAMPENING = 0.1  # 10% weight to new measurement (exponential moving average)
+# Auto-calibration smoothing (faster upward tracking during active radiator heat-up)
+DAMPENING = 0.15
+DAMPENING_RISING = 0.35
 
 
 @dataclass
@@ -312,13 +313,12 @@ class CalibrationManager:
         # Calculate current difference
         raw_diff = trv_temp - room_temp
 
-        # Dampening (smoothing)
-        # If offset is 0.0 (initial), set directly
+        # Dampening (smoothing): track rising radiator heat faster than cooling decay
         if cal.offset == 0.0:
             cal.offset = raw_diff
         else:
-            # Smooth usage: 80% old value, 20% new value
-            cal.offset = (1 - DAMPENING) * cal.offset + DAMPENING * raw_diff
+            alpha = DAMPENING_RISING if raw_diff > cal.offset else DAMPENING
+            cal.offset = (1 - alpha) * cal.offset + alpha * raw_diff
 
         # Clamp check if needed (e.g. max +/- 15 degrees)
         # Using 15.0 as a safe upper bound for offset

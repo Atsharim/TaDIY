@@ -162,6 +162,23 @@ class SensorManager:
                 raw_temp or 0,
             )
         else:
+            # Short reconnect grace period (< 60s): hold last EMA value instead of jumping to hot TRV fallback
+            if (
+                config.main_temp_sensor_id
+                and self._ema_value is not None
+                and self.last_valid_sensor_time is not None
+                and (
+                    datetime.now(timezone.utc) - self.last_valid_sensor_time
+                ).total_seconds()
+                < 60.0
+            ):
+                self._debug(
+                    "Temperature: main sensor %s briefly unavailable, holding EMA %.2f",
+                    config.main_temp_sensor_id,
+                    self._ema_value,
+                )
+                return round(self._ema_value, 2)
+
             # Fallback: TRV sensors only (no main sensor)
             self.is_fallback_active = bool(config.main_temp_sensor_id)
             self.active_sensor_id = (
@@ -206,6 +223,19 @@ class SensorManager:
         self._window_temperature = main_temp if main_temp is not None else raw_temp
 
         if raw_temp is None:
+            if (
+                self._ema_value is not None
+                and self.last_valid_sensor_time is not None
+                and (
+                    datetime.now(timezone.utc) - self.last_valid_sensor_time
+                ).total_seconds()
+                < 120.0
+            ):
+                self._debug(
+                    "Temperature: all sensors briefly unavailable, holding EMA %.2f",
+                    self._ema_value,
+                )
+                return round(self._ema_value, 2)
             self._debug("Temperature: NO SENSORS AVAILABLE")
             return None
 
