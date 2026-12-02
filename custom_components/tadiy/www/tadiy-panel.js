@@ -2680,6 +2680,7 @@ class TaDiyPanel extends HTMLElement {
                 <th>Raum</th>
                 <th>Ist-Temp</th>
                 <th>Sollwert</th>
+                <th>TRV-Ist</th>
                 <th>TRV-Ziel</th>
                 <th>Fenster</th>
                 <th>Komfort</th>
@@ -2687,17 +2688,29 @@ class TaDiyPanel extends HTMLElement {
               </tr>
             </thead>
             <tbody>
-              ${this._rooms.map(r => `
+              ${this._rooms.map(r => {
+                const trvIds = Array.isArray(r.trv_entities) && r.trv_entities.length > 0
+                  ? r.trv_entities
+                  : (Array.isArray(r.device_details) ? r.device_details.filter(d => d.type === 'trv').map(d => d.entity_id) : []);
+                const trvCurrentTemps = trvIds
+                  .map(id => this._hass?.states?.[id]?.attributes?.current_temperature)
+                  .filter(t => typeof t === 'number' && !isNaN(t));
+                const trvIst = trvCurrentTemps.length > 0
+                  ? (trvCurrentTemps.reduce((a, b) => a + b, 0) / trvCurrentTemps.length)
+                  : null;
+                return `
                 <tr>
                   <td><strong>${r.name}</strong></td>
                   <td>${typeof r.current_temp === 'number' ? r.current_temp.toFixed(1) + ' °C' : '---'}</td>
                   <td>${typeof r.target_temp === 'number' ? r.target_temp.toFixed(1) + ' °C' : 'AUS'}</td>
+                  <td>${trvIst !== null ? trvIst.toFixed(1) + ' °C' : '---'}</td>
                   <td>${r.trv_target ? r.trv_target + ' °C' : '---'}</td>
                   <td>${r.window_open ? '🔴 Offen' : r.window_status_known ? '🟢 Zu' : 'Unbestätigt'}</td>
                   <td>${r.comfort_level || '---'}</td>
                   <td>${r.has_problem ? '⚠️ Störung' : (r.hvac_action === 'heating' ? '🔥 Heizt' : '🟢 Idle')}</td>
                 </tr>
-              `).join('')}
+                `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -2925,6 +2938,89 @@ class TaDiyPanel extends HTMLElement {
               </div>
             `;
           }).join('')}
+        </div>
+
+        <!-- Debug Overview: All room sensors & devices used by TaDIY -->
+        <div class="system-card" style="margin-top: 20px;">
+          <h3>🔍 Debug-Übersicht: Alle Raum-Sensoren & Geräte</h3>
+          <p style="font-size: 13px; color: var(--secondary-text-color); margin-top: 0;">
+            Alle von TaDIY verwendeten Thermostate, Raum-Temperatursensoren und Fenster-/Türkontakte inkl. Live-Werten:
+          </p>
+          <table class="system-table">
+            <thead>
+              <tr>
+                <th>Raum</th>
+                <th>Typ</th>
+                <th>Gerät / Entity</th>
+                <th>Live-Wert / Status</th>
+                <th>Batterie</th>
+                <th>Letztes Update</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${this._rooms.flatMap(r => {
+                const seen = new Set();
+                const items = [];
+                const addDevice = (entityId, type, label) => {
+                  if (!entityId || seen.has(entityId)) return;
+                  seen.add(entityId);
+                  const st = this._hass?.states?.[entityId];
+                  const isOffline = !st || st.state === 'unavailable' || st.state === 'unknown';
+                  let typeBadge = '🔌 Sensor';
+                  if (type === 'trv') typeBadge = '🎛️ TRV';
+                  else if (type === 'window') typeBadge = '<ha-icon icon="mdi:window-open-variant" style="--mdc-icon-size: 16px; vertical-align: text-bottom;"></ha-icon> Fenster';
+                  else if (type === 'door') typeBadge = '🚪 Tür';
+                  else if (type === 'temp' || type === 'temperature') typeBadge = '🌡️ Raum-Temp';
+                  else if (type === 'humidity') typeBadge = '💧 Feuchte';
+
+                  let valueText = st ? st.state : 'unbekannt';
+                  if (isOffline) {
+                    valueText = `⚠️ ${st ? st.state : 'nicht gefunden'}`;
+                  } else if (type === 'trv') {
+                    const cur = st.attributes?.current_temperature;
+                    const tgt = st.attributes?.temperature;
+                    const act = st.attributes?.hvac_action || st.state;
+                    valueText = `Ist: ${typeof cur === 'number' ? cur.toFixed(1) + '°C' : '---'} | Soll: ${typeof tgt === 'number' ? tgt.toFixed(1) + '°C' : '---'} (${act})`;
+                  } else if (type === 'window' || type === 'door') {
+                    valueText = st.state === 'on' ? '🔴 Offen' : '🟢 Geschlossen';
+                  } else if (!isNaN(parseFloat(st.state))) {
+                    const unit = st.attributes?.unit_of_measurement || '';
+                    valueText = `${parseFloat(st.state).toFixed(1)} ${unit}`.trim();
+                  }
+
+                  const devMeta = Array.isArray(r.device_details)
+                    ? r.device_details.find(d => d.entity_id === entityId)
+                    : null;
+                  const bat = devMeta?.battery ?? st?.attributes?.battery_level ?? null;
+
+                  items.push(`
+                    <tr style="${isOffline ? 'background: rgba(239, 68, 68, 0.08);' : ''}">
+                      <td><strong>${r.name}</strong></td>
+                      <td>${typeBadge}</td>
+                      <td>
+                        <div>${label || st?.attributes?.friendly_name || entityId}</div>
+                        <div style="font-size: 11px; color: var(--secondary-text-color); font-family: monospace;">${entityId}</div>
+                      </td>
+                      <td><strong>${valueText}</strong></td>
+                      <td>${bat !== null && bat !== undefined ? `🔋 ${bat}%` : '---'}</td>
+                      <td style="font-size: 11px; color: var(--secondary-text-color);">${st?.last_updated ? new Date(st.last_updated).toLocaleTimeString() : '---'}</td>
+                    </tr>
+                  `);
+                };
+
+                if (Array.isArray(r.device_details)) {
+                  r.device_details.forEach(d => addDevice(d.entity_id, d.type, d.name));
+                }
+                if (Array.isArray(r.trv_entities)) {
+                  r.trv_entities.forEach(id => addDevice(id, 'trv', null));
+                }
+                if (r.active_temp_sensor) {
+                  addDevice(r.active_temp_sensor, 'temp', null);
+                }
+                return items;
+              }).join('')}
+            </tbody>
+          </table>
         </div>
       </div>
     `;
