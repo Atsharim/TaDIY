@@ -2533,9 +2533,11 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             or not getattr(self, "schedule_engine", None)
         ):
             return None
-        if hasattr(self, "override_manager") and (
-            self.override_manager.is_boost_active()
-            or self.override_manager.is_override_active()
+        # Fehlerursache: OverrideManager besitzt kein is_boost_active()/is_override_active(),
+        # sondern get_active_override(), was im Cool-down-Check zum AttributeError führte.
+        if (
+            hasattr(self, "override_manager")
+            and self.override_manager.get_active_override() is not None
         ):
             return None
 
