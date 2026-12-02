@@ -375,3 +375,31 @@ class PIDHeatingController(HeatingController):
         self._integral = 0.0
         self._last_error = 0.0
         self._last_update = None
+
+
+def evaluate_cooldown_lock(
+    fused_temp: float | None,
+    final_target: float | None,
+    next_change: tuple[datetime, float] | None,
+    now_local: datetime,
+    *,
+    window_minutes: int = 20,
+    min_drop_c: float = 0.5,
+) -> str | None:
+    """Return a German reason string if pre-setback cool-down lock should suppress heating."""
+    if fused_temp is None or final_target is None or next_change is None:
+        return None
+    next_dt, next_temp = next_change
+    seconds_until = (next_dt - now_local).total_seconds()
+    # Suppress new heating cycles within window_minutes before a >= min_drop_c setback
+    # as long as room temperature is still at or above the upcoming target.
+    if (
+        0 < seconds_until <= window_minutes * 60
+        and (final_target - next_temp) >= min_drop_c
+        and fused_temp >= next_temp
+    ):
+        return (
+            f"Cool-down-Sperre (Absenkung um {next_dt.strftime('%H:%M')} "
+            f"auf {next_temp:.1f}°C)"
+        )
+    return None

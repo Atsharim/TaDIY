@@ -21,6 +21,10 @@ from .const import (
     CONF_AWAY_TEMPERATURE,
     CONF_COUPLING_STRENGTH,
     CONF_DISABLE_VALVE_PROTECTION,
+    CONF_DYNAMIC_ACTIVITY_ENTITIES,
+    CONF_DYNAMIC_COMFORT_TEMP,
+    CONF_DYNAMIC_ECO_TEMP,
+    CONF_DYNAMIC_IDLE_TIMEOUT,
     CONF_HYSTERESIS,
     CONF_OVERRIDE_TIMEOUT,
     CONF_TARGET_TEMP_STEP,
@@ -341,6 +345,12 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
                 CONF_DISABLE_VALVE_PROTECTION
             )
             attrs["custom_trv_mode"] = opts.get("trv_mode")
+            attrs[CONF_DYNAMIC_ACTIVITY_ENTITIES] = opts.get(
+                CONF_DYNAMIC_ACTIVITY_ENTITIES, []
+            )
+            attrs[CONF_DYNAMIC_COMFORT_TEMP] = opts.get(CONF_DYNAMIC_COMFORT_TEMP, 21.5)
+            attrs[CONF_DYNAMIC_ECO_TEMP] = opts.get(CONF_DYNAMIC_ECO_TEMP, 18.0)
+            attrs[CONF_DYNAMIC_IDLE_TIMEOUT] = opts.get(CONF_DYNAMIC_IDLE_TIMEOUT, 20)
             attrs["has_custom_overrides"] = any(
                 opts.get(k) is not None
                 for k in [

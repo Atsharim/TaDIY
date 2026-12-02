@@ -155,7 +155,7 @@ DEFAULT_LEARN_HEATING_RATE: Final = True
 DEFAULT_TARGET_TEMP_STEP: Final = 0.5
 DEFAULT_TOLERANCE: Final = 0.3
 DEFAULT_EARLY_START_OFFSET: Final = 5  # minutes
-DEFAULT_EARLY_START_MAX: Final = 120  # 2 hours max pre-heat
+DEFAULT_EARLY_START_MAX: Final = 45  # 45 minutes max pre-heat
 DEFAULT_MIN_HEATING_RATE: Final = 0.5  # °C/h - für Options Flow
 DEFAULT_MAX_HEATING_RATE: Final = 3.0  # °C/h - für Options Flow
 DEFAULT_HEATING_RATE: Final = 1.0
@@ -319,6 +319,7 @@ ATTR_LOCATION_OVERRIDE: Final = "location_override"
 # Hub modes
 HUB_MODE_NORMAL: Final = "normal"
 HUB_MODE_HOMEOFFICE: Final = "homeoffice"
+HUB_MODE_DYNAMIC: Final = "dynamic"
 MODE_MANUAL: Final = "manual"
 MODE_OFF: Final = "off"
 
@@ -326,9 +327,25 @@ MODE_OFF: Final = "off"
 DEFAULT_HUB_MODES: Final = [
     HUB_MODE_NORMAL,
     HUB_MODE_HOMEOFFICE,
+    HUB_MODE_DYNAMIC,
     MODE_MANUAL,
     MODE_OFF,
 ]
+
+# Dynamic mode & night-routine config keys
+CONF_DYNAMIC_TV_ENTITIES: Final = "dynamic_tv_entities"
+CONF_DYNAMIC_OFFICE_ENTITIES: Final = "dynamic_office_entities"
+CONF_DYNAMIC_MUSIC_ENTITIES: Final = "dynamic_music_entities"
+CONF_DYNAMIC_GUEST_ENTITIES: Final = "dynamic_guest_entities"
+CONF_DYNAMIC_BED_ENTITIES: Final = "dynamic_bed_entities"
+CONF_DYNAMIC_ALARM_ENTITY: Final = "dynamic_alarm_entity"
+CONF_DYNAMIC_NIGHT_START_HOUR: Final = "dynamic_night_start_hour"
+CONF_DYNAMIC_NIGHT_END_HOUR: Final = "dynamic_night_end_hour"
+CONF_DYNAMIC_NIGHT_TEMP: Final = "dynamic_night_temp"
+CONF_DYNAMIC_ACTIVITY_ENTITIES: Final = "dynamic_activity_entities"
+CONF_DYNAMIC_COMFORT_TEMP: Final = "dynamic_comfort_temp"
+CONF_DYNAMIC_ECO_TEMP: Final = "dynamic_eco_temp"
+CONF_DYNAMIC_IDLE_TIMEOUT: Final = "dynamic_idle_timeout"
 
 # Mode limits
 MAX_CUSTOM_MODES: Final = 10  # Maximum total number of modes (including defaults)

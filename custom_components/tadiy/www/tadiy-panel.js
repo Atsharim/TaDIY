@@ -108,6 +108,15 @@ class TaDiyPanel extends HTMLElement {
     const temperature = Math.min(max, Math.max(min, next));
     if ((temperature - target) * step <= 0) return;
 
+    // Immediate optimistic UI update so rapid +/- clicks feel responsive
+    const card = this.shadowRoot?.querySelector(`.room-card[data-room="${entityId}"]`);
+    const label = card?.querySelector('.target-temp-label');
+    if (label) label.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
+    const tadoLabel = this.shadowRoot?.querySelector(`.tado-step-btn[data-entity="${entityId}"]`)
+      ?.closest('.tado-temp-control')
+      ?.querySelector('.tado-target-label');
+    if (tadoLabel) tadoLabel.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
+
     clearTimeout(pending?.timer);
     const request = { target: temperature };
     request.timer = setTimeout(async () => {
@@ -205,6 +214,14 @@ class TaDiyPanel extends HTMLElement {
         const lowBatteryDevices = batterySensor?.attributes?.low_battery_devices || [];
         const deviceDetails = batterySensor?.attributes?.device_details || [];
 
+        // Resolve energy savings sensor
+        const energySensor = Object.values(this._hass.states).find(s =>
+          s.entity_id.startsWith('sensor.') &&
+          s.entity_id.endsWith('_energy_savings_today') &&
+          normalize(s.entity_id).replace(/[^a-z0-9]/g, '').includes(cleanSlug)
+        );
+        const energyAttrs = energySensor?.attributes || {};
+
         const rawRoom = entity.attributes.room_name;
         const rawFriendly = entity.attributes.friendly_name;
         const resolvedName = (rawRoom && rawRoom !== 'Raumregler')
@@ -221,7 +238,7 @@ class TaDiyPanel extends HTMLElement {
           room_name: resolvedName,
           away_temperature: entity.attributes.away_temperature !== undefined ? entity.attributes.away_temperature : 15.0,
           tolerance: entity.attributes.tolerance !== undefined ? entity.attributes.tolerance : 0.5,
-          early_start_max_minutes: entity.attributes.early_start_max_minutes !== undefined ? entity.attributes.early_start_max_minutes : 120,
+          early_start_max_minutes: entity.attributes.early_start_max_minutes !== undefined ? entity.attributes.early_start_max_minutes : 45,
           window_open_timeout: entity.attributes.window_open_timeout !== undefined ? entity.attributes.window_open_timeout : 30,
           window_close_timeout: entity.attributes.window_close_timeout !== undefined ? entity.attributes.window_close_timeout : 60,
           min_heating_rate: entity.attributes.min_heating_rate !== undefined ? entity.attributes.min_heating_rate : 0.5,
@@ -255,6 +272,10 @@ class TaDiyPanel extends HTMLElement {
           pid_kp: entity.attributes.pid_kp !== undefined ? entity.attributes.pid_kp : 0.6,
           pid_ki: entity.attributes.pid_ki !== undefined ? entity.attributes.pid_ki : 0.01,
           pid_kd: entity.attributes.pid_kd !== undefined ? entity.attributes.pid_kd : 0.1,
+          dynamic_activity_entities: entity.attributes.dynamic_activity_entities || [],
+          dynamic_comfort_temp: entity.attributes.dynamic_comfort_temp !== undefined ? entity.attributes.dynamic_comfort_temp : 21.5,
+          dynamic_eco_temp: entity.attributes.dynamic_eco_temp !== undefined ? entity.attributes.dynamic_eco_temp : 18.0,
+          dynamic_idle_timeout: entity.attributes.dynamic_idle_timeout !== undefined ? entity.attributes.dynamic_idle_timeout : 20,
           has_custom_overrides: !!entity.attributes.has_custom_overrides,
           current_temp: entity.attributes.current_temperature,
           target_temp: entity.attributes.temperature,
@@ -287,6 +308,25 @@ class TaDiyPanel extends HTMLElement {
           offline_devices: offlineDevices,
           low_battery_devices: lowBatteryDevices,
           device_details: deviceDetails,
+          energy_savings: {
+            window_hours: Number(energyAttrs.window_open_hours || 0),
+            away_hours: Number(energyAttrs.away_mode_hours || 0),
+            weather_hours: Number(energyAttrs.weather_hours || 0),
+            overshoot_hours: Number(energyAttrs.overshoot_hours || 0),
+            window_interventions: Number(energyAttrs.window_interventions || 0),
+            away_interventions: Number(energyAttrs.away_interventions || 0),
+            weather_interventions: Number(energyAttrs.weather_interventions || 0),
+            overshoot_interventions: Number(energyAttrs.overshoot_interventions || 0),
+            interventions_today: Number(energyAttrs.total_interventions_today || 0),
+            interventions_week: Number(energyAttrs.total_interventions_week || 0),
+            interventions_30d: Number(energyAttrs.total_interventions_last_30_days || 0),
+            hours_today: Number(energyAttrs.total_hours_today || 0),
+            hours_week: Number(energyAttrs.total_hours_this_week || 0),
+            hours_30d: Number(energyAttrs.total_hours_last_30_days || 0),
+            percent_today: Number(energyAttrs.savings_percent_today || 0),
+            percent_week: Number(energyAttrs.savings_percent_week || 0),
+            percent_30d: Number(energyAttrs.savings_percent_last_30_days || 0),
+          },
         };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -308,6 +348,8 @@ class TaDiyPanel extends HTMLElement {
       this._hubModeEntityId = hubModeEntity.entity_id;
       this._hubAttributes = hubModeEntity.attributes || {};
       this._homeofficeTomorrow = !!this._hubAttributes.homeoffice_tomorrow;
+      this._locationOverride = this._hubAttributes.location_override || 'auto';
+      this._awayPhase = this._hubAttributes.away_phase || 'inactive';
 
       // Hub global offset and window setback settings
       this._globalOffsetTemp = Number(this._hubAttributes.global_offset_temp) || 0.0;
@@ -473,6 +515,7 @@ class TaDiyPanel extends HTMLElement {
           background: #10b981;
         }
         .hub-mode-dot.homeoffice { background: #3b82f6; }
+        .hub-mode-dot.dynamic { background: #8b5cf6; }
         .hub-mode-dot.away { background: #f59e0b; }
         .hub-mode-dot.off { background: #94a3b8; }
         .hub-mode-dropdown {
@@ -725,8 +768,9 @@ class TaDiyPanel extends HTMLElement {
           font-weight: 700;
         }
         .badge.window-closed {
-          background: #f8fafc;
-          color: #64748b;
+          background: var(--secondary-background-color, rgba(148, 163, 184, 0.14));
+          color: var(--secondary-text-color, #64748b);
+          border: 1px solid var(--divider-color, rgba(148, 163, 184, 0.25));
         }
         .badge.problem {
           background: #dc2626;
@@ -1421,6 +1465,9 @@ class TaDiyPanel extends HTMLElement {
         <button class="nav-tab ${this._activeTab === 'comfort' ? 'active' : ''}" data-tab="comfort">
           🌿 Raumluft-Komfort
         </button>
+        <button class="nav-tab ${this._activeTab === 'energy' ? 'active' : ''}" data-tab="energy">
+          🍃 Energy IQ / Einsparung
+        </button>
         <button class="nav-tab ${this._activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">
           📅 Wochen- & Modus-Zeitpläne
         </button>
@@ -1435,6 +1482,7 @@ class TaDiyPanel extends HTMLElement {
       <!-- Tab Content -->
       ${this._activeTab === 'overview' ? this.renderOverviewTab(roomCount, heatingCount, openWindowsCount, problemCount, avgTemp) : ''}
       ${this._activeTab === 'comfort' ? this.renderComfortTab(openWindowsCount) : ''}
+      ${this._activeTab === 'energy' ? this.renderEnergyTab() : ''}
       ${this._activeTab === 'schedules' ? this.renderSchedulesTab() : ''}
       ${this._activeTab === 'system' ? this.renderSystemTab(heatingCount) : ''}
       ${this._activeTab === 'trvs' ? this.renderTrvsTab() : ''}
@@ -1536,6 +1584,17 @@ class TaDiyPanel extends HTMLElement {
           <button class="quick-btn-homeoffice ${this._homeofficeTomorrow ? 'active' : ''}" data-action="toggle-homeoffice-tomorrow" title="Homeoffice für morgen vormerken (aktiviert sich morgen früh automatisch bis Feierabend)">
             📅 ${this._homeofficeTomorrow ? 'Homeoffice Morgen aktiv' : 'Homeoffice Morgen'}
           </button>
+          <button class="quick-btn-homeoffice ${this._locationOverride === 'home' ? 'active' : ''}" data-action="set-location-override" data-override="home" title="Anwesenheit manuell auf Zuhause setzen">
+            🏠 Zuhause
+          </button>
+          <button class="quick-btn-homeoffice ${this._locationOverride === 'away' ? 'active' : ''}" data-action="set-location-override" data-override="away" title="Abwesend-Modus sofort aktivieren (alle abwesend)">
+            🚶 Away
+          </button>
+          ${this._locationOverride && this._locationOverride !== 'auto' ? `
+            <button class="quick-btn-homeoffice" data-action="set-location-override" data-override="auto" title="Zurück zur automatischen Anwesenheitserkennung">
+              🔄 Auto
+            </button>
+          ` : ''}
         </div>
       </div>
 
@@ -1834,6 +1893,187 @@ class TaDiyPanel extends HTMLElement {
               📅 Zeitplan
             </button>
           </div>
+        </div>
+      </div>
+    `;
+  }
+
+  renderEnergyTab() {
+    const rooms = this._rooms || [];
+    const sum = (fn) => rooms.reduce((acc, r) => acc + (fn(r.energy_savings || {}) || 0), 0);
+
+    const hoursToday = sum(e => e.hours_today);
+    const hoursWeek = sum(e => e.hours_week);
+    const hours30d = sum(e => e.hours_30d);
+
+    const intToday = sum(e => e.interventions_today);
+    const intWeek = sum(e => e.interventions_week);
+    const int30d = sum(e => e.interventions_30d);
+
+    const winInt = sum(e => e.window_interventions);
+    const overInt = sum(e => e.overshoot_interventions);
+    const awayInt = sum(e => e.away_interventions);
+    const weatherInt = sum(e => e.weather_interventions);
+
+    const winHours = sum(e => e.window_hours);
+    const overHours = sum(e => e.overshoot_hours);
+    const awayHours = sum(e => e.away_hours);
+    const weatherHours = sum(e => e.weather_hours);
+
+    const avgPctToday = rooms.length > 0 ? (sum(e => e.percent_today) / rooms.length) : 0;
+    const avgPctWeek = rooms.length > 0 ? (sum(e => e.percent_week) / rooms.length) : 0;
+    const avgPct30d = rooms.length > 0 ? (sum(e => e.percent_30d) / rooms.length) : 0;
+
+    const totalCatHours = Math.max(winHours + overHours + awayHours + weatherHours, 0.001);
+    const categories = [
+      {
+        label: 'Fenster offen (Heizstopp)',
+        icon: 'mdi:window-open-variant',
+        color: '#0284c7',
+        count: winInt,
+        hours: winHours,
+      },
+      {
+        label: 'Overshoot-Vorabschaltung',
+        icon: 'mdi:target',
+        color: '#059669',
+        count: overInt,
+        hours: overHours,
+      },
+      {
+        label: 'Abwesenheits-Absenkung',
+        icon: 'mdi:walk',
+        color: '#d97706',
+        count: awayInt,
+        hours: awayHours,
+      },
+      {
+        label: 'Warmes Wetter / Sommerstopp',
+        icon: 'mdi:weather-sunny',
+        color: '#eab308',
+        count: weatherInt,
+        hours: weatherHours,
+      },
+    ];
+
+    return `
+      <div class="system-grid">
+        <div class="system-card" style="grid-column: 1 / -1; background: linear-gradient(135deg, rgba(5, 150, 105, 0.12) 0%, rgba(13, 148, 136, 0.06) 100%); border: 1px solid rgba(5, 150, 105, 0.25);">
+          <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+            <div>
+              <h3 style="margin: 0 0 4px 0; display: flex; align-items: center; gap: 8px;">
+                <ha-icon icon="mdi:leaf" style="color: #059669; --mdc-icon-size: 22px;"></ha-icon>
+                Energy IQ — Automatische Heizkosten-Einsparung
+              </h3>
+              <div style="font-size: 13px; color: var(--secondary-text-color);">
+                Direkt aus Raumzuständen gemessen (Heizstopps &amp; Vorabschaltungen ohne pauschale Kostenschätzung)
+              </div>
+            </div>
+            <div style="padding: 8px 16px; border-radius: 999px; background: rgba(5, 150, 105, 0.16); color: #059669; font-weight: 700; font-size: 14px;">
+              Ø ${avgPct30d.toFixed(1)} % weniger Heizzeit (30T)
+            </div>
+          </div>
+
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
+            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
+              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+                <ha-icon icon="mdi:lightning-bolt" style="color: #059669; --mdc-icon-size: 16px;"></ha-icon> Heute
+              </div>
+              <div style="font-size: 24px; font-weight: 700;">${intToday} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
+              <div style="font-size: 13px; color: #059669; font-weight: 600; margin-top: 4px;">
+                ${hoursToday.toFixed(1)} h gespart · ${avgPctToday.toFixed(1)} %
+              </div>
+            </div>
+
+            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
+              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+                <ha-icon icon="mdi:calendar-week" style="color: #0284c7; --mdc-icon-size: 16px;"></ha-icon> Diese Woche
+              </div>
+              <div style="font-size: 24px; font-weight: 700;">${intWeek} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
+              <div style="font-size: 13px; color: #0284c7; font-weight: 600; margin-top: 4px;">
+                ${hoursWeek.toFixed(1)} h gespart · ${avgPctWeek.toFixed(1)} %
+              </div>
+            </div>
+
+            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
+              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+                <ha-icon icon="mdi:chart-line" style="color: #7c3aed; --mdc-icon-size: 16px;"></ha-icon> Letzte 30 Tage
+              </div>
+              <div style="font-size: 24px; font-weight: 700;">${int30d} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
+              <div style="font-size: 13px; color: #7c3aed; font-weight: 600; margin-top: 4px;">
+                ${hours30d.toFixed(1)} h gespart · ${avgPct30d.toFixed(1)} %
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="system-card" style="grid-column: 1 / -1;">
+          <h3 style="display: flex; align-items: center; gap: 8px;">
+            <ha-icon icon="mdi:robot" style="color: var(--primary-color); --mdc-icon-size: 20px;"></ha-icon>
+            Eingriffe nach Automatik (Heute)
+          </h3>
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 10px;">
+            ${categories.map(cat => {
+              const pct = hoursToday > 0 ? Math.min(100, (cat.hours / totalCatHours) * 100) : 0;
+              return `
+                <div style="padding: 12px 14px; border-radius: 10px; background: var(--secondary-background-color, rgba(0,0,0,0.03)); border: 1px solid var(--divider-color, rgba(0,0,0,0.06));">
+                  <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+                    <span style="font-size: 13px; font-weight: 600; display: flex; align-items: center; gap: 6px;">
+                      <ha-icon icon="${cat.icon}" style="color: ${cat.color}; --mdc-icon-size: 17px;"></ha-icon>
+                      ${cat.label}
+                    </span>
+                    <span style="font-size: 13px; font-weight: 700;">${cat.count} ×</span>
+                  </div>
+                  <div style="height: 6px; border-radius: 999px; background: var(--divider-color, rgba(148,163,184,0.25)); overflow: hidden; margin-bottom: 6px;">
+                    <div style="height: 100%; width: ${pct.toFixed(0)}%; background: ${cat.color}; border-radius: 999px; transition: width 0.3s ease;"></div>
+                  </div>
+                  <div style="font-size: 12px; color: var(--secondary-text-color); display: flex; justify-content: space-between;">
+                    <span>Gesparte Heizzeit</span>
+                    <strong>${cat.hours.toFixed(2)} h</strong>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="system-card" style="grid-column: 1 / -1;">
+          <h3 style="display: flex; align-items: center; gap: 8px;">
+            <ha-icon icon="mdi:home-analytics" style="color: var(--primary-color); --mdc-icon-size: 20px;"></ha-icon>
+            Einsparung pro Raum
+          </h3>
+          <table class="system-table">
+            <thead>
+              <tr>
+                <th>Raum</th>
+                <th>Eingriffe heute</th>
+                <th>Fenster / Overshoot / Abw.</th>
+                <th>Gespart heute</th>
+                <th>Gespart 30 Tage</th>
+                <th>Heizzeit gespart</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rooms.map(r => {
+                const e = r.energy_savings || {};
+                const pct = e.percent_30d || e.percent_today || 0;
+                return `
+                  <tr>
+                    <td><strong>${r.name}</strong></td>
+                    <td>${e.interventions_today || 0} ×</td>
+                    <td>${e.window_interventions || 0} / ${e.overshoot_interventions || 0} / ${e.away_interventions || 0}</td>
+                    <td>${(e.hours_today || 0).toFixed(2)} h</td>
+                    <td>${(e.hours_30d || 0).toFixed(1)} h</td>
+                    <td>
+                      <span style="display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 12px; background: ${pct > 0 ? 'rgba(5, 150, 105, 0.14)' : 'rgba(148, 163, 184, 0.14)'}; color: ${pct > 0 ? '#059669' : 'var(--secondary-text-color)'};">
+                        ${pct.toFixed(1)} %
+                      </span>
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
         </div>
       </div>
     `;
@@ -2183,6 +2423,53 @@ class TaDiyPanel extends HTMLElement {
               <span class="setting-label">🚪 Standard Kopplungsstärke (0.1 - 1.0)</span>
               <input type="number" class="setting-input" id="setting-default-coupling-strength" value="${hubAttrs.coupling_strength ?? 0.5}" step="0.1" min="0.1" max="1.0">
             </div>
+
+            <details class="expert-settings" data-details-id="hub-dynamic-mode" ${this._openDetails && this._openDetails.has('hub-dynamic-mode') ? 'open' : ''} style="grid-column: 1 / -1; margin-top: 8px; padding: 14px 18px; background: var(--secondary-background-color, #f8fafc); border-radius: 10px; border: 1px dashed var(--divider-color, #cbd5e1);">
+              <summary style="cursor: pointer; font-weight: 600; font-size: 13px; color: var(--primary-color); user-select: none;">
+                🧠 Dynamisch-Modus & Nacht-Routine (TV / Büro / Gäste / Wecker)
+              </summary>
+              <p style="font-size: 12px; color: var(--secondary-text-color); margin: 8px 0 14px 0;">
+                Aktiv im Hub-Modus <strong>DYNAMIC</strong>. Kommagetrennte Entity-IDs (z.B. <code>media_player.tv, sensor.pc_leistung</code>; Leistungssensoren ab 15 W aktiv):
+              </p>
+              <div class="settings-grid" style="margin-top: 0;">
+                <div class="setting-item">
+                  <span class="setting-label">📺 TV-Entitäten</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-tv" value="${(hubAttrs.dynamic_tv_entities || []).join(', ')}" placeholder="media_player.wohnzimmer_tv">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">💻 Büro-Entitäten</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-office" value="${(hubAttrs.dynamic_office_entities || []).join(', ')}" placeholder="sensor.buero_leistung">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">🎵 Musik-Entitäten</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-music" value="${(hubAttrs.dynamic_music_entities || []).join(', ')}" placeholder="media_player.spotify">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">👥 Gäste-Entitäten</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-guests" value="${(hubAttrs.dynamic_guest_entities || []).join(', ')}" placeholder="input_boolean.gaeste">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">🛏️ Bett-Sensoren (optional)</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-bed" value="${(hubAttrs.dynamic_bed_entities || []).join(', ')}" placeholder="binary_sensor.bett_belegt">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">⏰ Wecker-Entität (Next Alarm)</span>
+                  <input type="text" class="setting-input" id="setting-dynamic-alarm" value="${hubAttrs.dynamic_alarm_entity || ''}" placeholder="sensor.handy_next_alarm">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">🌙 Nacht-Start (Stunde 0–23)</span>
+                  <input type="number" class="setting-input" id="setting-dynamic-night-start" value="${hubAttrs.dynamic_night_start_hour ?? 21}" step="1" min="0" max="23">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">☀️ Nacht-Ende (Stunde 0–23)</span>
+                  <input type="number" class="setting-input" id="setting-dynamic-night-end" value="${hubAttrs.dynamic_night_end_hour ?? 6}" step="1" min="0" max="23">
+                </div>
+                <div class="setting-item">
+                  <span class="setting-label">🌡️ Nacht-Absenktemp (°C)</span>
+                  <input type="number" class="setting-input" id="setting-dynamic-night-temp" value="${hubAttrs.dynamic_night_temp ?? 17.5}" step="0.5" min="10" max="22">
+                </div>
+              </div>
+            </details>
           </div>
           <button type="button" class="btn-save-settings" data-action="save-hub-settings">
             💾 Hub-Einstellungen speichern
@@ -2283,7 +2570,7 @@ class TaDiyPanel extends HTMLElement {
                 </div>
                 <div class="setting-item">
                   <span class="setting-label">⏳ Max. Vorheizzeit (Minuten)</span>
-                  <input type="number" class="setting-input" id="room-setting-early-start" value="${currentRoom.custom_early_start_max_minutes ?? ''}" step="15" min="0" max="240" placeholder="Vom Hub (${hubAttrs.early_start_max ?? 120} Min.)">
+                  <input type="number" class="setting-input" id="room-setting-early-start" value="${currentRoom.custom_early_start_max_minutes ?? ''}" step="15" min="0" max="240" placeholder="Vom Hub (${hubAttrs.early_start_max ?? 45} Min.)">
                 </div>
                 <div class="setting-item">
                   <span class="setting-label"><ha-icon icon="mdi:window-open-variant" style="--mdc-icon-size: 14px;"></ha-icon> Fenster-Offen Timeout (s)</span>
@@ -2330,6 +2617,33 @@ class TaDiyPanel extends HTMLElement {
                       <button type="button" id="btn-reset-pid" style="display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12px; font-weight: 500; cursor: pointer; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--card-background-color, #ffffff); color: var(--primary-text-color);">
                         🔄 PID-Werte auf Standard zurücksetzen
                       </button>
+                    </div>
+                  </div>
+                </details>
+
+                <details class="expert-settings" data-details-id="room-dynamic-mode" ${this._openDetails && this._openDetails.has('room-dynamic-mode') ? 'open' : ''} style="grid-column: 1 / -1; margin-top: 8px; padding: 14px 18px; background: var(--secondary-background-color, #f8fafc); border-radius: 10px; border: 1px dashed var(--divider-color, #cbd5e1);">
+                  <summary style="cursor: pointer; font-weight: 600; font-size: 13px; color: var(--primary-color); user-select: none;">
+                    🧠 Dynamisch: Geräteabhängig heizen (Raum-Aktivität)
+                  </summary>
+                  <p style="font-size: 12px; color: var(--secondary-text-color); margin: 8px 0 14px 0;">
+                    Im Hub-Modus <strong>DYNAMIC</strong> heizt der Raum bei aktiver Nutzung (z.B. PC/TV &ge; 15 W oder Bewegung) auf Komfort-Temp und senkt nach Ablauf der Nachlaufzeit auf Eco-Temp ab.
+                  </p>
+                  <div class="settings-grid" style="margin-top: 0;">
+                    <div class="setting-item" style="grid-column: 1 / -1;">
+                      <span class="setting-label">🔌 Aktivitäts-Entitäten (kommagetrennt)</span>
+                      <input type="text" class="setting-input" id="room-setting-dynamic-entities" value="${(currentRoom.dynamic_activity_entities || []).join(', ')}" placeholder="sensor.pc_power, binary_sensor.buero_bewegung">
+                    </div>
+                    <div class="setting-item">
+                      <span class="setting-label">🔥 Komfort-Temp bei Aktivität (°C)</span>
+                      <input type="number" class="setting-input" id="room-setting-dynamic-comfort" value="${currentRoom.dynamic_comfort_temp ?? 21.5}" step="0.5" min="16" max="26">
+                    </div>
+                    <div class="setting-item">
+                      <span class="setting-label">🍃 Eco-Temp bei Leerlauf (°C)</span>
+                      <input type="number" class="setting-input" id="room-setting-dynamic-eco" value="${currentRoom.dynamic_eco_temp ?? 18.0}" step="0.5" min="12" max="22">
+                    </div>
+                    <div class="setting-item">
+                      <span class="setting-label">⏱️ Nachlaufzeit (Min.)</span>
+                      <input type="number" class="setting-input" id="room-setting-dynamic-idle" value="${currentRoom.dynamic_idle_timeout ?? 20}" step="5" min="1" max="180">
                     </div>
                   </div>
                 </details>
@@ -2866,6 +3180,21 @@ class TaDiyPanel extends HTMLElement {
       });
     });
 
+    this.shadowRoot.querySelectorAll('[data-action="set-location-override"]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!this._hass) return;
+        const val = btn.dataset.override || 'auto';
+        try {
+          await this._hass.callService('tadiy', 'set_location_override', {
+            location_override: val
+          });
+        } catch (err) {
+          console.error('Failed to set location override:', err);
+        }
+      });
+    });
+
     // Sensor / Entity Dropdown Filter Helpers
     const setupSelectFilter = (filterInputId, selectId) => {
       const input = this.shadowRoot.getElementById(filterInputId);
@@ -2995,6 +3324,28 @@ class TaDiyPanel extends HTMLElement {
         const hubCouplingEl = this.shadowRoot.getElementById('setting-default-coupling-strength');
         if (hubCouplingEl && hubCouplingEl.value !== '') serviceData.coupling_strength = parseFloat(hubCouplingEl.value);
 
+        const parseEntityList = (el) => el
+          ? el.value.split(',').map(s => s.trim()).filter(Boolean)
+          : [];
+        const dynTvEl = this.shadowRoot.getElementById('setting-dynamic-tv');
+        const dynOfficeEl = this.shadowRoot.getElementById('setting-dynamic-office');
+        const dynMusicEl = this.shadowRoot.getElementById('setting-dynamic-music');
+        const dynGuestEl = this.shadowRoot.getElementById('setting-dynamic-guests');
+        const dynBedEl = this.shadowRoot.getElementById('setting-dynamic-bed');
+        const dynAlarmEl = this.shadowRoot.getElementById('setting-dynamic-alarm');
+        const dynNightStartEl = this.shadowRoot.getElementById('setting-dynamic-night-start');
+        const dynNightEndEl = this.shadowRoot.getElementById('setting-dynamic-night-end');
+        const dynNightTempEl = this.shadowRoot.getElementById('setting-dynamic-night-temp');
+        if (dynTvEl) serviceData.dynamic_tv_entities = parseEntityList(dynTvEl);
+        if (dynOfficeEl) serviceData.dynamic_office_entities = parseEntityList(dynOfficeEl);
+        if (dynMusicEl) serviceData.dynamic_music_entities = parseEntityList(dynMusicEl);
+        if (dynGuestEl) serviceData.dynamic_guest_entities = parseEntityList(dynGuestEl);
+        if (dynBedEl) serviceData.dynamic_bed_entities = parseEntityList(dynBedEl);
+        if (dynAlarmEl) serviceData.dynamic_alarm_entity = dynAlarmEl.value.trim() || null;
+        if (dynNightStartEl && dynNightStartEl.value !== '') serviceData.dynamic_night_start_hour = parseInt(dynNightStartEl.value);
+        if (dynNightEndEl && dynNightEndEl.value !== '') serviceData.dynamic_night_end_hour = parseInt(dynNightEndEl.value);
+        if (dynNightTempEl && dynNightTempEl.value !== '') serviceData.dynamic_night_temp = parseFloat(dynNightTempEl.value);
+
         try {
           saveSettingsBtn.textContent = '⏳ Wird gespeichert...';
           await this._hass.callService('tadiy', 'set_hub_config', serviceData);
@@ -3082,6 +3433,17 @@ class TaDiyPanel extends HTMLElement {
         if (pidKpEl && pidKpEl.value !== '') serviceData.pid_kp = parseFloat(pidKpEl.value);
         if (pidKiEl && pidKiEl.value !== '') serviceData.pid_ki = parseFloat(pidKiEl.value);
         if (pidKdEl && pidKdEl.value !== '') serviceData.pid_kd = parseFloat(pidKdEl.value);
+        const roomDynEntitiesEl = this.shadowRoot.getElementById('room-setting-dynamic-entities');
+        const roomDynComfortEl = this.shadowRoot.getElementById('room-setting-dynamic-comfort');
+        const roomDynEcoEl = this.shadowRoot.getElementById('room-setting-dynamic-eco');
+        const roomDynIdleEl = this.shadowRoot.getElementById('room-setting-dynamic-idle');
+        if (roomDynEntitiesEl) {
+          serviceData.dynamic_activity_entities = roomDynEntitiesEl.value
+            .split(',').map(s => s.trim()).filter(Boolean);
+        }
+        if (roomDynComfortEl && roomDynComfortEl.value !== '') serviceData.dynamic_comfort_temp = parseFloat(roomDynComfortEl.value);
+        if (roomDynEcoEl && roomDynEcoEl.value !== '') serviceData.dynamic_eco_temp = parseFloat(roomDynEcoEl.value);
+        if (roomDynIdleEl && roomDynIdleEl.value !== '') serviceData.dynamic_idle_timeout = parseInt(roomDynIdleEl.value);
         serviceData.adjacent_rooms = checkedAdjRooms;
 
         try {

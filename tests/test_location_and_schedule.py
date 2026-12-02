@@ -180,6 +180,42 @@ class TestLocationManager(unittest.TestCase):
         self.assertTrue(restored_mgr.is_away_mode_active())
         self.assertIsNotNone(restored_mgr._away_since)
 
+    def test_away_never_raises_below_schedule(self):
+        """Away mode never raises target above a lower scheduled setpoint (e.g. night setback)."""
+        self.mgr.set_manual_override(False, immediate=True)
+        self.assertEqual(
+            self.mgr.get_gradual_away_target(scheduled_target=15.0, away_target=17.0),
+            15.0,
+        )
+
+    def test_unavailable_person_does_not_trigger_away(self):
+        """Transient unavailable/unknown person entities fail safe to home."""
+        self.hass.states.get.return_value = MagicMock(state="unavailable")
+        mgr = LocationManager(self.hass, ["person.alice"])
+        state = mgr.update_location_state()
+        self.assertTrue(state.anyone_home)
+        self.assertFalse(mgr.is_away_mode_active())
+
+    def test_pre_arrival_radius_preheats_before_home(self):
+        """Person entering extended 1.5km radius around zone.home clears away reduction early."""
+        home_zone = MagicMock(
+            state="zoning", attributes={"latitude": 52.5200, "longitude": 13.4050}
+        )
+        # ~900m north of home
+        near_person = MagicMock(
+            state="not_home", attributes={"latitude": 52.5280, "longitude": 13.4050}
+        )
+        self.hass.states.get.side_effect = (
+            lambda eid: home_zone if eid == "zone.home" else near_person
+        )
+        mgr = LocationManager(
+            self.hass, ["person.alice"], pre_arrival_radius_m=1500.0
+        )
+        state = mgr.update_location_state()
+        self.assertFalse(state.anyone_home)
+        self.assertTrue(state.anyone_pre_arrival)
+        self.assertFalse(mgr.is_away_mode_active())
+
 
 class TestHomeofficeScheduleLogic(unittest.TestCase):
     """Test Homeoffice Feierabend-Rückfall schedule switching."""

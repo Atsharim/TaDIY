@@ -1196,6 +1196,94 @@ class TestHubCoordinatorAndBoiler(unittest.TestCase):
         target = coord.get_scheduled_target()
         self.assertEqual(target, 21.0)
 
+    def test_energy_savings_tracks_interventions_and_overshoot(self):
+        """TaDIYEnergySavingsSensor tracks intervention counts and overshoot savings."""
+        import sys
+        import types
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import homeassistant.util.dt as dt_util
+
+        if "homeassistant.components.sensor" not in sys.modules:
+            sensor_mod = types.ModuleType("homeassistant.components.sensor")
+            sensor_mod.SensorEntity = type("SensorEntity", (), {})
+            from dataclasses import dataclass
+
+            @dataclass(frozen=False)
+            class _SensorEntityDescription:
+                key: str = ""
+                name: str | None = None
+                icon: str | None = None
+                device_class: object = None
+                state_class: object = None
+                native_unit_of_measurement: object = None
+                entity_category: object = None
+                translation_key: str | None = None
+
+            sensor_mod.SensorEntityDescription = _SensorEntityDescription
+            sensor_mod.SensorDeviceClass = SimpleNamespace(
+                TEMPERATURE="temperature", HUMIDITY="humidity"
+            )
+            sensor_mod.SensorStateClass = SimpleNamespace(
+                MEASUREMENT="measurement", TOTAL_INCREASING="total_increasing"
+            )
+            sys.modules["homeassistant.components.sensor"] = sensor_mod
+
+        import homeassistant.helpers.entity as ha_entity
+
+        if not hasattr(ha_entity, "EntityCategory"):
+            ha_entity.EntityCategory = SimpleNamespace(DIAGNOSTIC="diagnostic")
+
+        import homeassistant.const as ha_const
+
+        if not hasattr(ha_const, "UnitOfTemperature"):
+            ha_const.UnitOfTemperature = SimpleNamespace(CELSIUS="°C")
+
+        from custom_components.tadiy.sensor import TaDIYEnergySavingsSensor
+
+        coord = MagicMock()
+        coord.hass = MagicMock()
+        coord.hub_coordinator = None
+        coord.savings_stats = {}
+        coord.room_config = SimpleNamespace(
+            name="Wohnzimmer", heating_power_kw=2.0, energy_price=0.3
+        )
+        coord.async_save_savings_stats = MagicMock(return_value=None)
+        coord._last_overshoot_compensated = False
+        coord.data = SimpleNamespace(
+            window_state=SimpleNamespace(heating_should_stop=False),
+            heating_active=False,
+            outdoor_temperature=5.0,
+            target_temperature=21.0,
+            current_temperature=20.7,
+        )
+        entry = MagicMock()
+        entry.entry_id = "room_energy_1"
+
+        sensor = TaDIYEnergySavingsSensor(coord, entry)
+        sensor.async_write_ha_state = MagicMock()
+        t0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+        with patch.object(dt_util, "now", return_value=t0):
+            sensor._handle_coordinator_update()
+
+        # Window open intervention
+        coord.data.window_state.heating_should_stop = True
+        with patch.object(dt_util, "now", return_value=t0 + timedelta(seconds=120)):
+            sensor._handle_coordinator_update()
+
+        # Overshoot pre-shutoff intervention
+        coord.data.window_state.heating_should_stop = False
+        coord._last_overshoot_compensated = True
+        with patch.object(dt_util, "now", return_value=t0 + timedelta(seconds=240)):
+            sensor._handle_coordinator_update()
+
+        attrs = sensor.extra_state_attributes
+        self.assertEqual(attrs["window_interventions"], 1)
+        self.assertEqual(attrs["overshoot_interventions"], 1)
+        self.assertEqual(attrs["total_interventions_today"], 2)
+        self.assertGreater(attrs["overshoot_hours"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

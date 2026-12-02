@@ -26,6 +26,15 @@ from .const import (
     CONF_DHW_TEMP_SENSOR,
     CONF_DISABLE_VALVE_PROTECTION,
     CONF_DONT_HEAT_BELOW_OUTDOOR,
+    CONF_DYNAMIC_ALARM_ENTITY,
+    CONF_DYNAMIC_BED_ENTITIES,
+    CONF_DYNAMIC_GUEST_ENTITIES,
+    CONF_DYNAMIC_MUSIC_ENTITIES,
+    CONF_DYNAMIC_NIGHT_END_HOUR,
+    CONF_DYNAMIC_NIGHT_START_HOUR,
+    CONF_DYNAMIC_NIGHT_TEMP,
+    CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
     CONF_FRIDAY_WEEKEND_START_HOUR,
@@ -183,6 +192,25 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                 "homeoffice_tomorrow": getattr(
                     self.coordinator, "_homeoffice_tomorrow", False
                 ),
+                "location_override": (
+                    "auto"
+                    if getattr(
+                        getattr(self.coordinator, "location_manager", None),
+                        "_manual_override",
+                        None,
+                    )
+                    is None
+                    else (
+                        "home"
+                        if self.coordinator.location_manager._manual_override
+                        else "away"
+                    )
+                ),
+                "away_phase": (
+                    self.coordinator.location_manager.get_away_phase()
+                    if getattr(self.coordinator, "location_manager", None)
+                    else "inactive"
+                ),
                 CONF_PERSON_ENTITIES: getattr(
                     self.coordinator,
                     "person_entities",
@@ -215,7 +243,7 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                     else None
                 ),
                 CONF_EARLY_START_OFFSET: cfg.get(CONF_EARLY_START_OFFSET, 15),
-                CONF_EARLY_START_MAX: cfg.get(CONF_EARLY_START_MAX, 120),
+                CONF_EARLY_START_MAX: cfg.get(CONF_EARLY_START_MAX, 45),
                 CONF_FRIDAY_WEEKEND_START_HOUR: cfg.get(
                     CONF_FRIDAY_WEEKEND_START_HOUR, 16
                 ),
@@ -267,6 +295,17 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                 CONF_USE_HVAC_OFF_FOR_LOW_TEMP: cfg.get(
                     CONF_USE_HVAC_OFF_FOR_LOW_TEMP, False
                 ),
+                CONF_DYNAMIC_TV_ENTITIES: cfg.get(CONF_DYNAMIC_TV_ENTITIES, []),
+                CONF_DYNAMIC_OFFICE_ENTITIES: cfg.get(CONF_DYNAMIC_OFFICE_ENTITIES, []),
+                CONF_DYNAMIC_MUSIC_ENTITIES: cfg.get(CONF_DYNAMIC_MUSIC_ENTITIES, []),
+                CONF_DYNAMIC_GUEST_ENTITIES: cfg.get(CONF_DYNAMIC_GUEST_ENTITIES, []),
+                CONF_DYNAMIC_BED_ENTITIES: cfg.get(CONF_DYNAMIC_BED_ENTITIES, []),
+                CONF_DYNAMIC_ALARM_ENTITY: cfg.get(CONF_DYNAMIC_ALARM_ENTITY),
+                CONF_DYNAMIC_NIGHT_START_HOUR: cfg.get(
+                    CONF_DYNAMIC_NIGHT_START_HOUR, 21
+                ),
+                CONF_DYNAMIC_NIGHT_END_HOUR: cfg.get(CONF_DYNAMIC_NIGHT_END_HOUR, 6),
+                CONF_DYNAMIC_NIGHT_TEMP: cfg.get(CONF_DYNAMIC_NIGHT_TEMP, 17.5),
             }
         return {}
 

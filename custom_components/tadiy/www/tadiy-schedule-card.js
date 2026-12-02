@@ -852,6 +852,12 @@ class TaDiyScheduleCard extends HTMLElement {
                         <button class="btn btn-success" data-action="add-block" data-mode-key="${def.key}">
                           ➕ Block hinzufügen
                         </button>
+                        <button class="btn btn-secondary" data-action="shift-all-temps" data-delta="-0.5" title="Alle Temperatur-Blöcke in diesem Zeitplan um 0,5°C absenken">
+                          ❄️ Alle −0,5°C
+                        </button>
+                        <button class="btn btn-secondary" data-action="shift-all-temps" data-delta="0.5" title="Alle Temperatur-Blöcke in diesem Zeitplan um 0,5°C anheben">
+                          🔥 Alle +0,5°C
+                        </button>
                         <button class="btn btn-secondary" data-action="reset-defaults" data-mode-key="${def.key}">
                           ↺ Standard wiederherstellen
                         </button>
@@ -859,6 +865,7 @@ class TaDiyScheduleCard extends HTMLElement {
                           ↺ Entwurf zurücksetzen
                         </button>
                       </div>
+                      ${this.renderScheduleTips(this._editingBlocks)}
                     </div>
                   ` : ''}
                 </div>
@@ -922,6 +929,16 @@ class TaDiyScheduleCard extends HTMLElement {
     // Add block button
     root.querySelectorAll('[data-action="add-block"]').forEach(btn => {
       btn.addEventListener('click', () => this.addBlock());
+    });
+
+    // Shift all block temperatures (+/- X°C)
+    root.querySelectorAll('[data-action="shift-all-temps"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const delta = parseFloat(btn.dataset.delta);
+        if (Number.isFinite(delta)) {
+          this.shiftAllBlockTemperatures(delta);
+        }
+      });
     });
 
     // Reset defaults button
@@ -1141,6 +1158,75 @@ class TaDiyScheduleCard extends HTMLElement {
     }
     this._isDirty = true;
     this.render();
+  }
+
+  renderScheduleTips(blocks) {
+    if (!Array.isArray(blocks) || blocks.length === 0) return '';
+    const state = this._hass?.states?.[this._config?.entity];
+    const heatingRate = Number(state?.attributes?.heating_rate) || 0.8;
+    const samples = Number(state?.attributes?.heating_rate_samples) || 0;
+    const earlyMax = Number(state?.attributes?.early_start_max_minutes) || 120;
+    const tips = [];
+
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      const prev = blocks[i === 0 ? blocks.length - 1 : i - 1];
+      const tCur = parseFloat(b.temperature);
+      const tPrev = parseFloat(prev.temperature);
+      const startM = this.timeToMinutes(b.start_time);
+      const endM = (b.end_time === '24:00' || b.end_time === '23:59') ? 1440 : this.timeToMinutes(b.end_time);
+      const durMin = Math.max(0, endM - startM);
+
+      if (Number.isFinite(tCur) && Number.isFinite(tPrev) && tCur - tPrev >= 2.0 && heatingRate > 0) {
+        const neededMin = Math.round(((tCur - tPrev) / heatingRate) * 60);
+        if (neededMin > earlyMax) {
+          tips.push(`Block ${b.start_time} (${tPrev.toFixed(1)} → ${tCur.toFixed(1)} °C): benötigt ~${neededMin} Min. Aufheizzeit bei ${heatingRate.toFixed(2)} °C/h (Max. Vorheizen: ${earlyMax} Min.) — Nachtabsenkung evtl. 1 °C höher setzen.`);
+        } else if (durMin > 0 && neededMin > durMin) {
+          tips.push(`Block ${b.start_time} (${durMin} Min.): Aufheizzeit (~${neededMin} Min.) ist länger als der Block selbst.`);
+        }
+      }
+
+      if (Number.isFinite(tCur) && tCur > 18.5 && (startM >= 22 * 60 || endM <= 5 * 60)) {
+        tips.push(`Nachtblock ${b.start_time}–${b.end_time} liegt bei ${tCur.toFixed(1)} °C — Absenkung auf 17,5–18,0 °C spart Heizzeit.`);
+      }
+
+      if (Number.isFinite(tCur) && Number.isFinite(tPrev) && tCur > tPrev && durMin > 0 && durMin < 60) {
+        tips.push(`Kurzer Heizblock ${b.start_time}–${b.end_time} (${durMin} Min.): unter 60 Min. lohnt Aufheizen meist kaum.`);
+      }
+    }
+
+    const headerNote = samples > 0
+      ? `Analyse auf Basis gelernter Heizrate (${heatingRate.toFixed(2)} °C/h, ${samples} Messungen)`
+      : `Analyse auf Basis Standard-Heizrate (${heatingRate.toFixed(2)} °C/h)`;
+
+    return `
+      <div style="margin-top: 12px; padding: 10px 14px; border-radius: 8px; background: rgba(2, 132, 199, 0.08); border: 1px solid rgba(2, 132, 199, 0.25); font-size: 12px;">
+        <div style="font-weight: 700; margin-bottom: 4px;">💡 Zeitplan-Optimierung (${headerNote})</div>
+        ${tips.length > 0
+          ? `<ul style="margin: 4px 0 0 18px; padding: 0;">${tips.map(t => `<li style="margin: 2px 0;">${t}</li>`).join('')}</ul>`
+          : `<div style="color: var(--tadiy-text-secondary);">✅ Blöcke und Aufheizzeiten passen gut zur gemessenen Raum-Heizrate.</div>`}
+      </div>
+    `;
+  }
+
+  shiftAllBlockTemperatures(delta) {
+    if (!Array.isArray(this._editingBlocks) || this._editingBlocks.length === 0) return;
+    let changed = false;
+    this._editingBlocks.forEach(block => {
+      if (typeof block.temperature === 'number' || (typeof block.temperature === 'string' && !['off', 'frost'].includes(block.temperature) && !isNaN(parseFloat(block.temperature)))) {
+        const cur = parseFloat(block.temperature);
+        const next = Math.min(30.0, Math.max(5.0, Math.round((cur + delta) * 10) / 10));
+        if (next !== cur) {
+          block.temperature = next;
+          changed = true;
+        }
+      }
+    });
+    if (changed) {
+      this._isDirty = true;
+      this.render();
+      this.showNotification(`Alle Blöcke um ${delta > 0 ? '+' : ''}${delta.toFixed(1)}°C angepasst (noch nicht gespeichert).`);
+    }
   }
 
   stepBlockTemperature(index, step) {

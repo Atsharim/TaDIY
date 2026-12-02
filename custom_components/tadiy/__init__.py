@@ -53,6 +53,19 @@ from .const import (
     CONF_DEFAULT_TRV_MODE,
     CONF_DISABLE_VALVE_PROTECTION,
     CONF_DONT_HEAT_BELOW_OUTDOOR,
+    CONF_DYNAMIC_ACTIVITY_ENTITIES,
+    CONF_DYNAMIC_ALARM_ENTITY,
+    CONF_DYNAMIC_BED_ENTITIES,
+    CONF_DYNAMIC_COMFORT_TEMP,
+    CONF_DYNAMIC_ECO_TEMP,
+    CONF_DYNAMIC_GUEST_ENTITIES,
+    CONF_DYNAMIC_IDLE_TIMEOUT,
+    CONF_DYNAMIC_MUSIC_ENTITIES,
+    CONF_DYNAMIC_NIGHT_END_HOUR,
+    CONF_DYNAMIC_NIGHT_START_HOUR,
+    CONF_DYNAMIC_NIGHT_TEMP,
+    CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
     CONF_FRIDAY_WEEKEND_START_HOUR,
@@ -1096,6 +1109,25 @@ async def async_register_services(
             vol.Optional("default_trv_mode"): cv.string,
             vol.Optional(CONF_USE_PID_CONTROL): cv.boolean,
             vol.Optional(CONF_USE_HVAC_OFF_FOR_LOW_TEMP): cv.boolean,
+            vol.Optional(CONF_DYNAMIC_TV_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_OFFICE_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_MUSIC_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_GUEST_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_BED_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_ALARM_ENTITY): vol.Any(None, cv.string),
+            vol.Optional(CONF_DYNAMIC_NIGHT_START_HOUR): vol.Coerce(int),
+            vol.Optional(CONF_DYNAMIC_NIGHT_END_HOUR): vol.Coerce(int),
+            vol.Optional(CONF_DYNAMIC_NIGHT_TEMP): vol.Coerce(float),
         }
     )
 
@@ -1155,6 +1187,15 @@ async def async_register_services(
             CONF_DEFAULT_TRV_MODE,
             CONF_USE_PID_CONTROL,
             CONF_USE_HVAC_OFF_FOR_LOW_TEMP,
+            CONF_DYNAMIC_TV_ENTITIES,
+            CONF_DYNAMIC_OFFICE_ENTITIES,
+            CONF_DYNAMIC_MUSIC_ENTITIES,
+            CONF_DYNAMIC_GUEST_ENTITIES,
+            CONF_DYNAMIC_BED_ENTITIES,
+            CONF_DYNAMIC_ALARM_ENTITY,
+            CONF_DYNAMIC_NIGHT_START_HOUR,
+            CONF_DYNAMIC_NIGHT_END_HOUR,
+            CONF_DYNAMIC_NIGHT_TEMP,
         ]:
             if key in call.data:
                 val = call.data[key]
@@ -1219,6 +1260,10 @@ async def async_register_services(
             # Sicherstellen, dass config_data immer ein modifizierbares dict ist.
             coord.config_data = {**new_data, **new_options}
             coord._update_global_settings()
+            if hasattr(coord, "dynamic_manager") and hasattr(
+                coord, "_build_dynamic_config"
+            ):
+                coord.dynamic_manager.config = coord._build_dynamic_config()
             coord.async_update_listeners()
             hass.async_create_task(coord.async_request_refresh())
         _LOGGER.info("Hub options updated via service: %s", call.data)
@@ -1292,6 +1337,12 @@ async def async_register_services(
             vol.Optional("min_heating_rate"): vol.Any(None, vol.Coerce(float)),
             vol.Optional("max_heating_rate"): vol.Any(None, vol.Coerce(float)),
             vol.Optional(CONF_ADJACENT_ROOMS): vol.All(cv.ensure_list, [cv.string]),
+            vol.Optional(CONF_DYNAMIC_ACTIVITY_ENTITIES): vol.All(
+                cv.ensure_list, [cv.string]
+            ),
+            vol.Optional(CONF_DYNAMIC_COMFORT_TEMP): vol.Any(None, vol.Coerce(float)),
+            vol.Optional(CONF_DYNAMIC_ECO_TEMP): vol.Any(None, vol.Coerce(float)),
+            vol.Optional(CONF_DYNAMIC_IDLE_TIMEOUT): vol.Any(None, cv.positive_int),
         }
     )
 
@@ -1412,6 +1463,10 @@ async def async_register_services(
             "min_heating_rate",
             "max_heating_rate",
             CONF_ADJACENT_ROOMS,
+            CONF_DYNAMIC_ACTIVITY_ENTITIES,
+            CONF_DYNAMIC_COMFORT_TEMP,
+            CONF_DYNAMIC_ECO_TEMP,
+            CONF_DYNAMIC_IDLE_TIMEOUT,
         ]:
             if key in call.data:
                 val = call.data[key]
@@ -1435,6 +1490,8 @@ async def async_register_services(
         )
 
         # Apply immediately to running room coordinator if available
+        if matched_coordinator:
+            matched_coordinator._raw_config_data = {**room_entry.data, **new_options}
         if matched_coordinator and hasattr(matched_coordinator, "room_config"):
             hub_s = (
                 matched_coordinator.hub_coordinator.global_settings

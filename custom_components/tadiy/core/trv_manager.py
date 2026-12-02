@@ -185,8 +185,19 @@ class TrvManager:
                 and self._last_applied_should_heat == should_heat
                 and self._last_applied_safety_override == safety_override
             ):
+                # Do not suppress if a TRV reports an implausible low target (< trv_min, e.g. Moes 1.5°C wake-up echo)
+                trv_min = self.coordinator.room_config.trv_min_temp
+                has_implausible_trv = False
+                if isinstance(trv_min, (int, float)):
+                    for trv_id in self.coordinator.room_config.trv_entity_ids:
+                        st = self.hass.states.get(trv_id)
+                        t_attr = st.attributes.get("temperature") if st else None
+                        if isinstance(t_attr, (int, float)) and t_attr < trv_min:
+                            has_implausible_trv = True
+                            break
+
                 # Enforce minimum interval even for "same" state
-                if self._last_command_time is not None:
+                if not has_implausible_trv and self._last_command_time is not None:
                     elapsed = (
                         dt_util.utcnow() - self._last_command_time
                     ).total_seconds()

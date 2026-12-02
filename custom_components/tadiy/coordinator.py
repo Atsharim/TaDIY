@@ -29,6 +29,19 @@ from .const import (
     CONF_DEFAULT_TRV_MODE,
     CONF_DISABLE_VALVE_PROTECTION,
     CONF_DONT_HEAT_BELOW_OUTDOOR,
+    CONF_DYNAMIC_ACTIVITY_ENTITIES,
+    CONF_DYNAMIC_ALARM_ENTITY,
+    CONF_DYNAMIC_BED_ENTITIES,
+    CONF_DYNAMIC_COMFORT_TEMP,
+    CONF_DYNAMIC_ECO_TEMP,
+    CONF_DYNAMIC_GUEST_ENTITIES,
+    CONF_DYNAMIC_IDLE_TIMEOUT,
+    CONF_DYNAMIC_MUSIC_ENTITIES,
+    CONF_DYNAMIC_NIGHT_END_HOUR,
+    CONF_DYNAMIC_NIGHT_START_HOUR,
+    CONF_DYNAMIC_NIGHT_TEMP,
+    CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
     CONF_FRIDAY_WEEKEND_START_HOUR,
@@ -113,6 +126,7 @@ from .const import (
     DEFAULT_WINDOW_NEIGHBOR_SETBACK_ENABLED,
     DEFAULT_WINDOW_OPEN_TIMEOUT,
     DOMAIN,
+    HUB_MODE_DYNAMIC,
     HUB_MODE_HOMEOFFICE,
     HUB_MODE_NORMAL,
     HUB_UPDATE_INTERVAL,
@@ -132,6 +146,7 @@ from .const import (
     STORAGE_VERSION_SCHEDULES,
 )
 from .core.control import HeatingController, PIDConfig, PIDHeatingController
+from .core.dynamic_mode import DynamicHubConfig, DynamicModeManager
 from .core.early_start import EarlyStartCalculator, HeatUpModel
 from .core.heating_curve import HeatingCurve, HeatingCurveConfig
 from .core.location import LocationManager
@@ -224,6 +239,9 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         self.person_entities = list(config_data.get(CONF_PERSON_ENTITIES, []))
         self.location_manager = LocationManager(hass, self.person_entities)
 
+        # Dynamic heating & night-routine manager
+        self.dynamic_manager = DynamicModeManager(hass, self._build_dynamic_config())
+
         # Global quick offset (±X°C)
         self.global_offset_temp: float = 0.0
         self.global_offset_step: float = float(
@@ -306,6 +324,31 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         self.dhw_temp_sensor = config_data.get(CONF_DHW_TEMP_SENSOR)
         self.dhw_temperature: float | None = None
         self.dhw_sensor_available: bool = True
+
+    def _build_dynamic_config(self) -> DynamicHubConfig:
+        """Build DynamicHubConfig from current hub config_data and hub_mode."""
+        return DynamicHubConfig(
+            enabled=self.hub_mode == HUB_MODE_DYNAMIC,
+            tv_entities=list(self.config_data.get(CONF_DYNAMIC_TV_ENTITIES, []) or []),
+            office_entities=list(
+                self.config_data.get(CONF_DYNAMIC_OFFICE_ENTITIES, []) or []
+            ),
+            music_entities=list(
+                self.config_data.get(CONF_DYNAMIC_MUSIC_ENTITIES, []) or []
+            ),
+            guest_entities=list(
+                self.config_data.get(CONF_DYNAMIC_GUEST_ENTITIES, []) or []
+            ),
+            bed_entities=list(
+                self.config_data.get(CONF_DYNAMIC_BED_ENTITIES, []) or []
+            ),
+            alarm_entity=self.config_data.get(CONF_DYNAMIC_ALARM_ENTITY) or None,
+            night_start_hour=int(
+                self.config_data.get(CONF_DYNAMIC_NIGHT_START_HOUR, 21)
+            ),
+            night_end_hour=int(self.config_data.get(CONF_DYNAMIC_NIGHT_END_HOUR, 6)),
+            night_temp=float(self.config_data.get(CONF_DYNAMIC_NIGHT_TEMP, 17.5)),
+        )
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from coordinator."""
@@ -1089,6 +1132,8 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 self._homeoffice_started_time = None
             if isinstance(self.data, dict):
                 self.data["hub_mode"] = mode
+            if hasattr(self, "dynamic_manager"):
+                self.dynamic_manager.config = self._build_dynamic_config()
             self.async_update_listeners()
             _LOGGER.debug("Hub mode set to: %s", mode)
 
@@ -1510,6 +1555,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self.entry_id = entry_id
         self.hass = hass
         self._hub_coordinator = hub_coordinator
+        self._raw_config_data = dict(room_data)
 
         # Transform config flow data to RoomConfig format
         room_config_data = self._transform_config_data(room_data)
@@ -2472,6 +2518,49 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         hub_settings = self.get_hub_settings()
         return hub_settings.get(CONF_GLOBAL_EARLY_START_MAX, DEFAULT_EARLY_START_MAX)
 
+    def _check_cooldown_lock(
+        self,
+        fused_temp: float | None,
+        final_target: float | None,
+        hub_mode: str,
+        now_local: datetime | None = None,
+    ) -> str | None:
+        """Return reason string if pre-setback cool-down lock should suppress heating."""
+        if (
+            fused_temp is None
+            or final_target is None
+            or hub_mode in ("manual", "off")
+            or not getattr(self, "schedule_engine", None)
+        ):
+            return None
+        if hasattr(self, "override_manager") and (
+            self.override_manager.is_boost_active()
+            or self.override_manager.is_override_active()
+        ):
+            return None
+
+        hub_settings = self.get_hub_settings()
+        friday_weekend_start_hour = hub_settings.get(
+            CONF_FRIDAY_WEEKEND_START_HOUR, DEFAULT_FRIDAY_WEEKEND_START_HOUR
+        )
+        homeoffice_end_hour = hub_settings.get(
+            CONF_HOMEOFFICE_END_HOUR, DEFAULT_HOMEOFFICE_END_HOUR
+        )
+        next_change = self.schedule_engine.get_next_schedule_change(
+            self.room_config.name,
+            hub_mode,
+            friday_weekend_start_hour=friday_weekend_start_hour,
+            homeoffice_end_hour=homeoffice_end_hour,
+        )
+        from .core.control import evaluate_cooldown_lock
+
+        return evaluate_cooldown_lock(
+            fused_temp=fused_temp,
+            final_target=final_target,
+            next_change=next_change,
+            now_local=now_local or dt_util.now(),
+        )
+
     def get_override_timeout(self) -> str:
         """
         Get effective override timeout mode (Room > Hub priority).
@@ -2513,17 +2602,42 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
     def get_scheduled_target(self) -> float | None:
         """Get scheduled target temperature for this room (with optional heating curve and weather prediction)."""
         mode = self.get_hub_mode()
+        self._dynamic_reason = None
 
         friday_weekend_start_hour, homeoffice_end_hour = (
             self.get_schedule_transition_hours()
         )
 
+        schedule_mode = HUB_MODE_NORMAL if mode == HUB_MODE_DYNAMIC else mode
         base_target = self.schedule_engine.get_target_temperature(
             self.room_config.name,
-            mode,
+            schedule_mode,
             friday_weekend_start_hour=friday_weekend_start_hour,
             homeoffice_end_hour=homeoffice_end_hour,
         )
+
+        # Evaluate dynamic / night-routine mode if active on hub
+        if (
+            mode == HUB_MODE_DYNAMIC
+            and self.hub_coordinator
+            and hasattr(self.hub_coordinator, "dynamic_manager")
+        ):
+            raw_room_cfg = getattr(self, "_raw_config_data", None) or {}
+            dyn_res = self.hub_coordinator.dynamic_manager.evaluate_room(
+                self.room_config.name,
+                base_target,
+                activity_entities=list(
+                    raw_room_cfg.get(CONF_DYNAMIC_ACTIVITY_ENTITIES, []) or []
+                ),
+                comfort_temp=float(raw_room_cfg.get(CONF_DYNAMIC_COMFORT_TEMP, 21.5)),
+                eco_temp=float(raw_room_cfg.get(CONF_DYNAMIC_ECO_TEMP, 18.0)),
+                idle_timeout_minutes=int(
+                    raw_room_cfg.get(CONF_DYNAMIC_IDLE_TIMEOUT, 20)
+                ),
+            )
+            if dyn_res.target_override is not None:
+                base_target = dyn_res.target_override
+                self._dynamic_reason = dyn_res.reason
 
         self.debug(
             "rooms", "get_scheduled_target - mode=%s, target=%s", mode, base_target
@@ -2559,6 +2673,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         hub_settings = self.get_hub_settings()
 
         # Apply Early Start pre-heating if enabled
+        self._early_start_target_time = None
         use_early_start = hub_settings.get(
             CONF_GLOBAL_USE_EARLY_START, self.room_config.use_early_start
         )
@@ -2599,6 +2714,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                         next_dt.strftime("%H:%M"),
                         effective_start.strftime("%H:%M"),
                     )
+                    self._early_start_target_time = next_dt.strftime("%H:%M")
                     base_target = next_temp
 
         # Apply heating curve if enabled and outdoor temp available (Hub setting takes precedence)
@@ -3300,6 +3416,16 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             if hub_mode == "off" or window_state.heating_should_stop:
                 should_heat = False
 
+            # Pre-setback cool-down lock (20 min before scheduled drop)
+            self._cooldown_lock_reason = None
+            if should_heat and not overheat:
+                cooldown_reason = self._check_cooldown_lock(
+                    fused_temp, final_target, hub_mode
+                )
+                if cooldown_reason:
+                    should_heat = False
+                    self._cooldown_lock_reason = cooldown_reason
+
             # Safety overrides
             if overheat:
                 should_heat = False
@@ -3516,10 +3642,29 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             target_source = f"Manueller Override ({active_override.override_temp:.1f}°C, {duration})"
         elif self._manual_room_off:
             target_source = "Raum manuell AUS"
-        elif hub_mode == "away":
-            target_source = (
-                f"Abwesend-Modus ({self.room_config.away_temperature:.1f}°C)"
+        elif hub_mode == "away" or (
+            self.hub_coordinator
+            and self.hub_coordinator.is_away_mode_active()
+            and hub_mode not in ("manual", "off")
+        ):
+            loc_mgr = (
+                self.hub_coordinator.location_manager if self.hub_coordinator else None
             )
+            phase = loc_mgr.get_away_phase() if loc_mgr else "full"
+            if phase == "grace":
+                rem_min = max(
+                    1,
+                    int((1800 - loc_mgr.get_away_duration_seconds()) / 60),
+                )
+                target_source = f"Abwesend: Schonfrist (noch {rem_min} Min.)"
+            elif phase == "partial":
+                target_source = f"Abwesend: Teilabsenkung ({final_target:.1f}°C)"
+            else:
+                target_source = (
+                    f"Abwesend: Volle Absenkung ({final_target:.1f}°C)"
+                    if final_target is not None
+                    else f"Abwesend-Modus ({self.room_config.away_temperature:.1f}°C)"
+                )
         elif hub_mode == "homeoffice":
             target_source = (
                 f"Homeoffice ({scheduled_target:.1f}°C)"
@@ -3528,22 +3673,31 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             )
         elif hub_mode == "off":
             target_source = "System AUS (Frostschutz)"
+        elif getattr(self, "_dynamic_reason", None):
+            target_source = self._dynamic_reason
         elif scheduled_target is not None:
-            friday_weekend_start_hour = DEFAULT_FRIDAY_WEEKEND_START_HOUR
-            if self.hub_coordinator:
-                friday_weekend_start_hour = self.hub_coordinator.global_settings.get(
-                    CONF_FRIDAY_WEEKEND_START_HOUR, DEFAULT_FRIDAY_WEEKEND_START_HOUR
+            early_time = getattr(self, "_early_start_target_time", None)
+            if early_time:
+                target_source = f"Vorheizen (Early Start für {early_time}: {scheduled_target:.1f}°C)"
+            else:
+                friday_weekend_start_hour = DEFAULT_FRIDAY_WEEKEND_START_HOUR
+                if self.hub_coordinator:
+                    friday_weekend_start_hour = (
+                        self.hub_coordinator.global_settings.get(
+                            CONF_FRIDAY_WEEKEND_START_HOUR,
+                            DEFAULT_FRIDAY_WEEKEND_START_HOUR,
+                        )
+                    )
+                now_dt = dt_util.now()
+                is_friday_weekend = (
+                    now_dt.weekday() == 4 and now_dt.hour >= friday_weekend_start_hour
                 )
-            now_dt = dt_util.now()
-            is_friday_weekend = (
-                now_dt.weekday() == 4 and now_dt.hour >= friday_weekend_start_hour
-            )
-            sched_label = (
-                "Wochenende"
-                if (now_dt.weekday() >= 5 or is_friday_weekend)
-                else "Wochentag"
-            )
-            target_source = f"Zeitplan ({sched_label}: {scheduled_target:.1f}°C)"
+                sched_label = (
+                    "Wochenende"
+                    if (now_dt.weekday() >= 5 or is_friday_weekend)
+                    else "Wochentag"
+                )
+                target_source = f"Zeitplan ({sched_label}: {scheduled_target:.1f}°C)"
         else:
             target_source = "Standard-Sollwert"
 
@@ -3569,7 +3723,9 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             else:
                 decision_reason = "Heizbedarf aktiv"
         else:
-            if (
+            if getattr(self, "_cooldown_lock_reason", None):
+                decision_reason = self._cooldown_lock_reason
+            elif (
                 fused_temp is not None
                 and final_target is not None
                 and overshoot_cutoff is not None
