@@ -997,10 +997,10 @@ class TaDIYHeatingTimeSensor(CoordinatorEntity, SensorEntity):
         # Day rollover: archive yesterday, reset counter
         if self._last_date is not None and self._last_date != today_str:
             self._daily_history[self._last_date] = self._today_seconds
-            # Prune history older than 31 days
+            # Prune history older than 366 days (for 1-year Energy IQ view)
             from datetime import timedelta as _td
 
-            cutoff = (now - _td(days=31)).strftime("%Y-%m-%d")
+            cutoff = (now - _td(days=366)).strftime("%Y-%m-%d")
             self._daily_history = {
                 d: s for d, s in self._daily_history.items() if d >= cutoff
             }
@@ -1103,12 +1103,10 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
         total_away = self._away_seconds
         total_weather = self._weather_seconds
         total_overshoot = self._overshoot_seconds
-        total_interventions = (
-            self._window_interventions
-            + self._away_interventions
-            + self._weather_interventions
-            + self._overshoot_interventions
-        )
+        win_int = self._window_interventions
+        away_int = self._away_interventions
+        weather_int = self._weather_interventions
+        overshoot_int = self._overshoot_interventions
 
         for day, hist in self._daily_history.items():
             if day != self._last_date and day_filter(day):
@@ -1116,13 +1114,12 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
                 total_away += hist.get("away_seconds", 0.0)
                 total_weather += hist.get("weather_seconds", 0.0)
                 total_overshoot += hist.get("overshoot_seconds", 0.0)
-                total_interventions += (
-                    int(hist.get("window_interventions", 0))
-                    + int(hist.get("away_interventions", 0))
-                    + int(hist.get("weather_interventions", 0))
-                    + int(hist.get("overshoot_interventions", 0))
-                )
+                win_int += int(hist.get("window_interventions", 0))
+                away_int += int(hist.get("away_interventions", 0))
+                weather_int += int(hist.get("weather_interventions", 0))
+                overshoot_int += int(hist.get("overshoot_interventions", 0))
 
+        total_interventions = win_int + away_int + weather_int + overshoot_int
         total_hours = (
             total_window + total_away + total_weather + total_overshoot
         ) / 3600.0
@@ -1132,6 +1129,14 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
             "euros": round(kwh * self._energy_price, 2),
             "hours": round(total_hours, 1),
             "interventions": total_interventions,
+            "window_hours": round(total_window / 3600.0, 2),
+            "away_hours": round(total_away / 3600.0, 2),
+            "weather_hours": round(total_weather / 3600.0, 2),
+            "overshoot_hours": round(total_overshoot / 3600.0, 2),
+            "window_interventions": win_int,
+            "away_interventions": away_int,
+            "weather_interventions": weather_int,
+            "overshoot_interventions": overshoot_int,
         }
 
     def _week_savings(self) -> dict[str, float | int]:
@@ -1154,13 +1159,13 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
         prefix = dt_util.now().strftime("%Y-%m-")
         return self._aggregate_savings(lambda day: day.startswith(prefix))
 
-    def _last_30_days_savings(self) -> dict[str, float | int]:
-        """Sum savings for the last 30 days (rolling window)."""
+    def _last_n_days_savings(self, days: int) -> dict[str, float | int]:
+        """Sum savings for the last N days (rolling window)."""
         from datetime import timedelta
 
         from homeassistant.util import dt as dt_util
 
-        cutoff_date = (dt_util.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+        cutoff_date = (dt_util.now() - timedelta(days=days)).strftime("%Y-%m-%d")
         return self._aggregate_savings(lambda day: day >= cutoff_date)
 
     @property
@@ -1168,7 +1173,9 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
         """Return detailed savings breakdown."""
         week = self._week_savings()
         month = self._month_savings()
-        last_30 = self._last_30_days_savings()
+        last_7 = self._last_n_days_savings(7)
+        last_30 = self._last_n_days_savings(30)
+        last_365 = self._last_n_days_savings(365)
 
         # Calculate % savings (based on 24h potential heating time)
         total_hours_today = (
@@ -1194,6 +1201,12 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
         )
         savings_percent_last_30 = (
             (last_30["hours"] / (24.0 * 30)) * 100 if last_30["hours"] > 0 else 0.0
+        )
+        savings_percent_last_7 = (
+            (last_7["hours"] / (24.0 * 7)) * 100 if last_7["hours"] > 0 else 0.0
+        )
+        savings_percent_last_365 = (
+            (last_365["hours"] / (24.0 * 365)) * 100 if last_365["hours"] > 0 else 0.0
         )
 
         return {
@@ -1229,6 +1242,34 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
             "total_hours_last_30_days": last_30["hours"],
             "total_interventions_last_30_days": last_30["interventions"],
             "savings_percent_last_30_days": round(savings_percent_last_30, 1),
+            # Unified range breakdown for Energy IQ UI (1d / 7d / 30d / 365d)
+            "range_breakdown": {
+                "1d": {
+                    "hours": round(total_hours_today, 2),
+                    "interventions": total_interventions_today,
+                    "percent": round(savings_percent_today, 1),
+                    "window_hours": round(self._window_seconds / 3600.0, 2),
+                    "away_hours": round(self._away_seconds / 3600.0, 2),
+                    "weather_hours": round(self._weather_seconds / 3600.0, 2),
+                    "overshoot_hours": round(self._overshoot_seconds / 3600.0, 2),
+                    "window_interventions": self._window_interventions,
+                    "away_interventions": self._away_interventions,
+                    "weather_interventions": self._weather_interventions,
+                    "overshoot_interventions": self._overshoot_interventions,
+                },
+                "7d": {
+                    **last_7,
+                    "percent": round(savings_percent_last_7, 1),
+                },
+                "30d": {
+                    **last_30,
+                    "percent": round(savings_percent_last_30, 1),
+                },
+                "365d": {
+                    **last_365,
+                    "percent": round(savings_percent_last_365, 1),
+                },
+            },
             # Configuration
             "heating_power_kw": self._heating_power_kw,
             "energy_price_eur_kwh": self._energy_price,
@@ -1290,10 +1331,10 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
                 "weather_interventions": self._weather_interventions,
                 "overshoot_interventions": self._overshoot_interventions,
             }
-            # Prune history older than 31 days
+            # Prune history older than 366 days (for 1-year Energy IQ view)
             from datetime import timedelta as _td
 
-            cutoff = (now - _td(days=31)).strftime("%Y-%m-%d")
+            cutoff = (now - _td(days=366)).strftime("%Y-%m-%d")
             self._daily_history = {
                 d: s for d, s in self._daily_history.items() if d >= cutoff
             }

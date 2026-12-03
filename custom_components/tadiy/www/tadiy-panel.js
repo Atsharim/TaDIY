@@ -214,10 +214,11 @@ class TaDiyPanel extends HTMLElement {
         const lowBatteryDevices = batterySensor?.attributes?.low_battery_devices || [];
         const deviceDetails = batterySensor?.attributes?.device_details || [];
 
-        // Resolve energy savings sensor
+        // Fehlerursache: Home Assistant übersetzt den Sensor-Suffix auf deutschen Systemen
+        // zu "_energie_savings_today" statt "_energy_savings_today", wodurch kein Sensor gefunden wurde.
         const energySensor = Object.values(this._hass.states).find(s =>
           s.entity_id.startsWith('sensor.') &&
-          s.entity_id.endsWith('_energy_savings_today') &&
+          (s.entity_id.endsWith('_energy_savings_today') || s.entity_id.endsWith('_energie_savings_today')) &&
           normalize(s.entity_id).replace(/[^a-z0-9]/g, '').includes(cleanSlug)
         );
         const energyAttrs = energySensor?.attributes || {};
@@ -326,6 +327,7 @@ class TaDiyPanel extends HTMLElement {
             percent_today: Number(energyAttrs.savings_percent_today || 0),
             percent_week: Number(energyAttrs.savings_percent_week || 0),
             percent_30d: Number(energyAttrs.savings_percent_last_30_days || 0),
+            range_breakdown: energyAttrs.range_breakdown || null,
           },
         };
       })
@@ -1900,7 +1902,60 @@ class TaDiyPanel extends HTMLElement {
 
   renderEnergyTab() {
     const rooms = this._rooms || [];
+    const range = this._energyRange || '30d';
+    const rangeLabels = { '1d': 'Heute (1 Tag)', '7d': '7 Tage', '30d': '1 Monat (30 Tage)', '365d': '1 Jahr' };
+    const rangeShort = { '1d': '1T', '7d': '7T', '30d': '30T', '365d': '1J' };
+
+    const getRangeStats = (e) => {
+      const rb = e.range_breakdown?.[range];
+      if (rb) return rb;
+      if (range === '1d') {
+        return {
+          hours: e.hours_today || 0,
+          interventions: e.interventions_today || 0,
+          percent: e.percent_today || 0,
+          window_hours: e.window_hours || 0,
+          away_hours: e.away_hours || 0,
+          weather_hours: e.weather_hours || 0,
+          overshoot_hours: e.overshoot_hours || 0,
+          window_interventions: e.window_interventions || 0,
+          away_interventions: e.away_interventions || 0,
+          weather_interventions: e.weather_interventions || 0,
+          overshoot_interventions: e.overshoot_interventions || 0,
+        };
+      }
+      if (range === '7d') {
+        return {
+          hours: e.hours_week || 0,
+          interventions: e.interventions_week || 0,
+          percent: e.percent_week || 0,
+          window_hours: e.window_hours || 0,
+          away_hours: e.away_hours || 0,
+          weather_hours: e.weather_hours || 0,
+          overshoot_hours: e.overshoot_hours || 0,
+          window_interventions: e.window_interventions || 0,
+          away_interventions: e.away_interventions || 0,
+          weather_interventions: e.weather_interventions || 0,
+          overshoot_interventions: e.overshoot_interventions || 0,
+        };
+      }
+      return {
+        hours: e.hours_30d || 0,
+        interventions: e.interventions_30d || 0,
+        percent: e.percent_30d || 0,
+        window_hours: e.window_hours || 0,
+        away_hours: e.away_hours || 0,
+        weather_hours: e.weather_hours || 0,
+        overshoot_hours: e.overshoot_hours || 0,
+        window_interventions: e.window_interventions || 0,
+        away_interventions: e.away_interventions || 0,
+        weather_interventions: e.weather_interventions || 0,
+        overshoot_interventions: e.overshoot_interventions || 0,
+      };
+    };
+
     const sum = (fn) => rooms.reduce((acc, r) => acc + (fn(r.energy_savings || {}) || 0), 0);
+    const sumRange = (field) => rooms.reduce((acc, r) => acc + (Number(getRangeStats(r.energy_savings || {})[field]) || 0), 0);
 
     const hoursToday = sum(e => e.hours_today);
     const hoursWeek = sum(e => e.hours_week);
@@ -1910,19 +1965,21 @@ class TaDiyPanel extends HTMLElement {
     const intWeek = sum(e => e.interventions_week);
     const int30d = sum(e => e.interventions_30d);
 
-    const winInt = sum(e => e.window_interventions);
-    const overInt = sum(e => e.overshoot_interventions);
-    const awayInt = sum(e => e.away_interventions);
-    const weatherInt = sum(e => e.weather_interventions);
+    const activeHours = sumRange('hours');
+    const winInt = sumRange('window_interventions');
+    const overInt = sumRange('overshoot_interventions');
+    const awayInt = sumRange('away_interventions');
+    const weatherInt = sumRange('weather_interventions');
 
-    const winHours = sum(e => e.window_hours);
-    const overHours = sum(e => e.overshoot_hours);
-    const awayHours = sum(e => e.away_hours);
-    const weatherHours = sum(e => e.weather_hours);
+    const winHours = sumRange('window_hours');
+    const overHours = sumRange('overshoot_hours');
+    const awayHours = sumRange('away_hours');
+    const weatherHours = sumRange('weather_hours');
 
     const avgPctToday = rooms.length > 0 ? (sum(e => e.percent_today) / rooms.length) : 0;
     const avgPctWeek = rooms.length > 0 ? (sum(e => e.percent_week) / rooms.length) : 0;
     const avgPct30d = rooms.length > 0 ? (sum(e => e.percent_30d) / rooms.length) : 0;
+    const avgPctActive = rooms.length > 0 ? (sumRange('percent') / rooms.length) : 0;
 
     const totalCatHours = Math.max(winHours + overHours + awayHours + weatherHours, 0.001);
     const categories = [
@@ -1969,8 +2026,22 @@ class TaDiyPanel extends HTMLElement {
                 Direkt aus Raumzuständen gemessen (Heizstopps &amp; Vorabschaltungen ohne pauschale Kostenschätzung)
               </div>
             </div>
-            <div style="padding: 8px 16px; border-radius: 999px; background: rgba(5, 150, 105, 0.16); color: #059669; font-weight: 700; font-size: 14px;">
-              Ø ${avgPct30d.toFixed(1)} % weniger Heizzeit (30T)
+            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+              <div style="display: inline-flex; gap: 4px; padding: 4px; border-radius: 999px; background: var(--card-background-color); border: 1px solid var(--divider-color, rgba(0,0,0,0.1));">
+                ${[
+                  { id: '1d', label: '1 Tag' },
+                  { id: '7d', label: '7 Tage' },
+                  { id: '30d', label: '1 Monat' },
+                  { id: '365d', label: '1 Jahr' },
+                ].map(opt => `
+                  <button type="button" data-energy-range="${opt.id}" style="border: none; cursor: pointer; padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 600; background: ${range === opt.id ? '#059669' : 'transparent'}; color: ${range === opt.id ? '#ffffff' : 'var(--secondary-text-color)'};">
+                    ${opt.label}
+                  </button>
+                `).join('')}
+              </div>
+              <div style="padding: 8px 16px; border-radius: 999px; background: rgba(5, 150, 105, 0.16); color: #059669; font-weight: 700; font-size: 14px;">
+                Ø ${avgPctActive.toFixed(1)} % weniger Heizzeit (${rangeShort[range]})
+              </div>
             </div>
           </div>
 
@@ -2010,11 +2081,11 @@ class TaDiyPanel extends HTMLElement {
         <div class="system-card" style="grid-column: 1 / -1;">
           <h3 style="display: flex; align-items: center; gap: 8px;">
             <ha-icon icon="mdi:robot" style="color: var(--primary-color); --mdc-icon-size: 20px;"></ha-icon>
-            Eingriffe nach Automatik (Heute)
+            Eingriffe nach Automatik (${rangeLabels[range]})
           </h3>
           <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; margin-top: 10px;">
             ${categories.map(cat => {
-              const pct = hoursToday > 0 ? Math.min(100, (cat.hours / totalCatHours) * 100) : 0;
+              const pct = activeHours > 0 ? Math.min(100, (cat.hours / totalCatHours) * 100) : 0;
               return `
                 <div style="padding: 12px 14px; border-radius: 10px; background: var(--secondary-background-color, rgba(0,0,0,0.03)); border: 1px solid var(--divider-color, rgba(0,0,0,0.06));">
                   <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
@@ -2046,24 +2117,25 @@ class TaDiyPanel extends HTMLElement {
             <thead>
               <tr>
                 <th>Raum</th>
-                <th>Eingriffe heute</th>
+                <th>Eingriffe (${rangeShort[range]})</th>
                 <th>Fenster / Overshoot / Abw.</th>
-                <th>Gespart heute</th>
-                <th>Gespart 30 Tage</th>
+                <th>Gespart (${rangeShort[range]})</th>
+                <th>Gespart (Heute)</th>
                 <th>Heizzeit gespart</th>
               </tr>
             </thead>
             <tbody>
               ${rooms.map(r => {
                 const e = r.energy_savings || {};
-                const pct = e.percent_30d || e.percent_today || 0;
+                const rs = getRangeStats(e);
+                const pct = Number(rs.percent || 0);
                 return `
                   <tr>
                     <td><strong>${r.name}</strong></td>
-                    <td>${e.interventions_today || 0} ×</td>
-                    <td>${e.window_interventions || 0} / ${e.overshoot_interventions || 0} / ${e.away_interventions || 0}</td>
+                    <td>${rs.interventions || 0} ×</td>
+                    <td>${rs.window_interventions || 0} / ${rs.overshoot_interventions || 0} / ${rs.away_interventions || 0}</td>
+                    <td>${Number(rs.hours || 0).toFixed(2)} h</td>
                     <td>${(e.hours_today || 0).toFixed(2)} h</td>
-                    <td>${(e.hours_30d || 0).toFixed(1)} h</td>
                     <td>
                       <span style="display: inline-block; padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 12px; background: ${pct > 0 ? 'rgba(5, 150, 105, 0.14)' : 'rgba(148, 163, 184, 0.14)'}; color: ${pct > 0 ? '#059669' : 'var(--secondary-text-color)'};">
                         ${pct.toFixed(1)} %
@@ -3063,6 +3135,14 @@ class TaDiyPanel extends HTMLElement {
           this._isFormDirty = false;
           this.render();
         }
+      });
+    });
+
+    // Energy IQ Timeframe Switcher
+    this.shadowRoot.querySelectorAll('[data-energy-range]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this._energyRange = btn.dataset.energyRange;
+        this.render();
       });
     });
 
