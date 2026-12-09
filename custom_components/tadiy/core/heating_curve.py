@@ -10,13 +10,15 @@ _LOGGER = logging.getLogger(__name__)
 
 @dataclass
 class HeatingCurveConfig:
-    """Configuration for weather-compensated heating curve."""
+    """Configuration for weather-compensated room comfort curve."""
 
-    outdoor_reference_temp: float = 0.0
+    outdoor_reference_temp: float = 10.0
     indoor_target_temp: float = 21.0
     curve_slope: float = 0.5
     min_indoor_target: float = 15.0
     max_indoor_target: float = 24.0
+    max_positive_boost: float = 1.0
+    max_negative_setback: float = 0.5
 
 
 class HeatingCurve:
@@ -44,8 +46,16 @@ class HeatingCurve:
         Returns:
             Adjusted target temperature (°C)
         """
+        # Room-side weather compensation (DIN EN 12831 comfort correction):
+        # Scales curve_slope (0.1..2.0, default 0.5) to ~0.03 °C per °C below 10 °C
+        # and clamps to [-0.5, +1.0] °C so winter frost adds subtle wall-radiation
+        # compensation without overheating or underheating in mild weather.
         outdoor_delta = outdoor_temp - self.config.outdoor_reference_temp
-        target_adjustment = -1 * self.config.curve_slope * outdoor_delta
+        raw_adjustment = -0.06 * self.config.curve_slope * outdoor_delta
+        target_adjustment = max(
+            -self.config.max_negative_setback,
+            min(self.config.max_positive_boost, raw_adjustment),
+        )
 
         adjusted_target = base_target + target_adjustment
 

@@ -36,6 +36,7 @@ from .const import (
 from .core.device_helpers import get_device_info
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(
@@ -467,7 +468,11 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
             override_timeout,
         )
 
-        # Use the same safety, calibration and command tracking as scheduled changes.
+        # Fehlerursache: Erst nach vollständigem TRV-Refresh wurde der State geschrieben (1-2s Lag).
+        # Jetzt wird target_temperature sofort an HA gemeldet, bevor der Refresh läuft.
+        if self.coordinator.data is not None:
+            self.coordinator.data.target_temperature = float(temperature)
+            self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self) -> None:

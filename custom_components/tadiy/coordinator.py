@@ -3428,6 +3428,18 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                     should_heat = False
                     self._cooldown_lock_reason = cooldown_reason
 
+            # Fehlerursache: _last_overshoot_compensated wurde nie gesetzt, wodurch
+            # Energy IQ Overshoot-Einsparungen immer 0 blieben.
+            self._last_overshoot_compensated = bool(
+                self._cooldown_lock_reason is not None
+                or (
+                    overshoot_cutoff is not None
+                    and fused_temp is not None
+                    and fused_temp >= overshoot_cutoff
+                    and not should_heat
+                )
+            )
+
             # Safety overrides
             if overheat:
                 should_heat = False

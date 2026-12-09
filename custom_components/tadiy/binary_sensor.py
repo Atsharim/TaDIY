@@ -19,6 +19,7 @@ from .const import DOMAIN
 from .core.device_helpers import get_device_info
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 
 async def async_setup_entry(

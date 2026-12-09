@@ -36,6 +36,7 @@ from .core.device_helpers import get_device_info
 from .core.temperature import calculate_comfort as _calculate_comfort
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 
 def _get_window_sensor_state(data: Any) -> str:
@@ -1376,7 +1377,13 @@ class TaDIYEnergySavingsSensor(CoordinatorEntity, SensorEntity):
             ):
                 active_category = "weather"
             elif (
-                getattr(self.coordinator, "_last_overshoot_compensated", False)
+                (
+                    getattr(self.coordinator, "_last_overshoot_compensated", False)
+                    is True
+                    or isinstance(
+                        getattr(self.coordinator, "_cooldown_lock_reason", None), str
+                    )
+                )
                 and not data.heating_active
                 and data.target_temperature is not None
                 and data.current_temperature < data.target_temperature

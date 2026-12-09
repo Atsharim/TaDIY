@@ -29,6 +29,7 @@ from .const import (
 from .core.device_helpers import get_device_info
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 HUB_NUMBER_TYPES: tuple[NumberEntityDescription, ...] = (
     NumberEntityDescription(

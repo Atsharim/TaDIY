@@ -20,6 +20,7 @@ class TaDiyPanel extends HTMLElement {
     this._hasOpenDropdown = false;
     this._openDetails = new Set();
     this._isFormDirty = false;
+    this._energyRange = '30d';
   }
 
   set hass(hass) {
@@ -108,7 +109,11 @@ class TaDiyPanel extends HTMLElement {
     const temperature = Math.min(max, Math.max(min, next));
     if ((temperature - target) * step <= 0) return;
 
-    // Immediate optimistic UI update so rapid +/- clicks feel responsive
+    // Fehlerursache: _pendingRoomTargets wurde im finally sofort gelöscht, bevor der
+    // aktualisierte HA-State ankam; Zwischen-Renders überschrieben das Label rückwärts.
+    const roomObj = this._rooms?.find(r => r.entity_id === entityId);
+    if (roomObj) roomObj.target_temp = temperature;
+
     const card = this.shadowRoot?.querySelector(`.room-card[data-room="${entityId}"]`);
     const label = card?.querySelector('.target-temp-label');
     if (label) label.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
@@ -118,8 +123,11 @@ class TaDiyPanel extends HTMLElement {
     if (tadoLabel) tadoLabel.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
 
     clearTimeout(pending?.timer);
-    const request = { target: temperature };
+    const request = { target: temperature, sent: false, expiresAt: Date.now() + 4000 };
     request.timer = setTimeout(async () => {
+      request.sent = true;
+      request.timer = null;
+      request.expiresAt = Date.now() + 3000;
       try {
         await this._hass.callService('climate', 'set_temperature', {
           entity_id: entityId,
@@ -127,7 +135,6 @@ class TaDiyPanel extends HTMLElement {
         });
       } catch (err) {
         console.error('Failed to set temperature:', err);
-      } finally {
         if (this._pendingRoomTargets.get(entityId) === request) {
           this._pendingRoomTargets.delete(entityId);
         }
@@ -279,7 +286,15 @@ class TaDiyPanel extends HTMLElement {
           dynamic_idle_timeout: entity.attributes.dynamic_idle_timeout !== undefined ? entity.attributes.dynamic_idle_timeout : 20,
           has_custom_overrides: !!entity.attributes.has_custom_overrides,
           current_temp: entity.attributes.current_temperature,
-          target_temp: entity.attributes.temperature,
+          target_temp: (() => {
+            const p = this._pendingRoomTargets.get(entity.entity_id);
+            if (!p) return entity.attributes.temperature;
+            if (p.sent && (entity.attributes.temperature === p.target || Date.now() > p.expiresAt)) {
+              this._pendingRoomTargets.delete(entity.entity_id);
+              return entity.attributes.temperature;
+            }
+            return p.target;
+          })(),
           hvac_action: entity.attributes.hvac_action,
           hvac_mode: entity.state,
           current_humidity: entity.attributes.current_humidity || (humiditySensor ? humiditySensor.state : null),
@@ -1957,13 +1972,15 @@ class TaDiyPanel extends HTMLElement {
     const sum = (fn) => rooms.reduce((acc, r) => acc + (fn(r.energy_savings || {}) || 0), 0);
     const sumRange = (field) => rooms.reduce((acc, r) => acc + (Number(getRangeStats(r.energy_savings || {})[field]) || 0), 0);
 
-    const hoursToday = sum(e => e.hours_today);
-    const hoursWeek = sum(e => e.hours_week);
-    const hours30d = sum(e => e.hours_30d);
+    const hoursToday = sum(e => e.range_breakdown?.['1d']?.hours ?? e.hours_today);
+    const hoursWeek = sum(e => e.range_breakdown?.['7d']?.hours ?? e.hours_week);
+    const hours30d = sum(e => e.range_breakdown?.['30d']?.hours ?? e.hours_30d);
+    const hoursYear = sum(e => e.range_breakdown?.['365d']?.hours ?? e.hours_30d);
 
-    const intToday = sum(e => e.interventions_today);
-    const intWeek = sum(e => e.interventions_week);
-    const int30d = sum(e => e.interventions_30d);
+    const intToday = sum(e => e.range_breakdown?.['1d']?.interventions ?? e.interventions_today);
+    const intWeek = sum(e => e.range_breakdown?.['7d']?.interventions ?? e.interventions_week);
+    const int30d = sum(e => e.range_breakdown?.['30d']?.interventions ?? e.interventions_30d);
+    const intYear = sum(e => e.range_breakdown?.['365d']?.interventions ?? e.interventions_30d);
 
     const activeHours = sumRange('hours');
     const winInt = sumRange('window_interventions');
@@ -1976,9 +1993,10 @@ class TaDiyPanel extends HTMLElement {
     const awayHours = sumRange('away_hours');
     const weatherHours = sumRange('weather_hours');
 
-    const avgPctToday = rooms.length > 0 ? (sum(e => e.percent_today) / rooms.length) : 0;
-    const avgPctWeek = rooms.length > 0 ? (sum(e => e.percent_week) / rooms.length) : 0;
-    const avgPct30d = rooms.length > 0 ? (sum(e => e.percent_30d) / rooms.length) : 0;
+    const avgPctToday = rooms.length > 0 ? (sum(e => e.range_breakdown?.['1d']?.percent ?? e.percent_today) / rooms.length) : 0;
+    const avgPctWeek = rooms.length > 0 ? (sum(e => e.range_breakdown?.['7d']?.percent ?? e.percent_week) / rooms.length) : 0;
+    const avgPct30d = rooms.length > 0 ? (sum(e => e.range_breakdown?.['30d']?.percent ?? e.percent_30d) / rooms.length) : 0;
+    const avgPctYear = rooms.length > 0 ? (sum(e => e.range_breakdown?.['365d']?.percent ?? e.percent_30d) / rooms.length) : 0;
     const avgPctActive = rooms.length > 0 ? (sumRange('percent') / rooms.length) : 0;
 
     const totalCatHours = Math.max(winHours + overHours + awayHours + weatherHours, 0.001);
@@ -2045,36 +2063,23 @@ class TaDiyPanel extends HTMLElement {
             </div>
           </div>
 
-          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px;">
-            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
-              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <ha-icon icon="mdi:lightning-bolt" style="color: #059669; --mdc-icon-size: 16px;"></ha-icon> Heute
+          <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 14px;">
+            ${[
+              { id: '1d', title: 'Heute (1T)', icon: 'mdi:lightning-bolt', color: '#059669', cnt: intToday, hrs: hoursToday, pct: avgPctToday },
+              { id: '7d', title: '7 Tage', icon: 'mdi:calendar-week', color: '#0284c7', cnt: intWeek, hrs: hoursWeek, pct: avgPctWeek },
+              { id: '30d', title: '1 Monat (30T)', icon: 'mdi:chart-line', color: '#7c3aed', cnt: int30d, hrs: hours30d, pct: avgPct30d },
+              { id: '365d', title: '1 Jahr (365T)', icon: 'mdi:calendar-range', color: '#d97706', cnt: intYear, hrs: hoursYear, pct: avgPctYear },
+            ].map(card => `
+              <div data-energy-range="${card.id}" style="cursor: pointer; background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: ${range === card.id ? '2px solid ' + card.color : '1px solid var(--divider-color, rgba(0,0,0,0.08))'};">
+                <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
+                  <ha-icon icon="${card.icon}" style="color: ${card.color}; --mdc-icon-size: 16px;"></ha-icon> ${card.title}
+                </div>
+                <div style="font-size: 24px; font-weight: 700;">${card.cnt} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
+                <div style="font-size: 13px; color: ${card.color}; font-weight: 600; margin-top: 4px;">
+                  ${card.hrs.toFixed(1)} h gespart · ${card.pct.toFixed(1)} %
+                </div>
               </div>
-              <div style="font-size: 24px; font-weight: 700;">${intToday} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
-              <div style="font-size: 13px; color: #059669; font-weight: 600; margin-top: 4px;">
-                ${hoursToday.toFixed(1)} h gespart · ${avgPctToday.toFixed(1)} %
-              </div>
-            </div>
-
-            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
-              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <ha-icon icon="mdi:calendar-week" style="color: #0284c7; --mdc-icon-size: 16px;"></ha-icon> Diese Woche
-              </div>
-              <div style="font-size: 24px; font-weight: 700;">${intWeek} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
-              <div style="font-size: 13px; color: #0284c7; font-weight: 600; margin-top: 4px;">
-                ${hoursWeek.toFixed(1)} h gespart · ${avgPctWeek.toFixed(1)} %
-              </div>
-            </div>
-
-            <div style="background: var(--card-background-color); border-radius: 12px; padding: 14px 16px; border: 1px solid var(--divider-color, rgba(0,0,0,0.08));">
-              <div style="font-size: 12px; color: var(--secondary-text-color); margin-bottom: 6px; display: flex; align-items: center; gap: 6px;">
-                <ha-icon icon="mdi:chart-line" style="color: #7c3aed; --mdc-icon-size: 16px;"></ha-icon> Letzte 30 Tage
-              </div>
-              <div style="font-size: 24px; font-weight: 700;">${int30d} × <span style="font-size: 14px; font-weight: 500; color: var(--secondary-text-color);">Eingriffe</span></div>
-              <div style="font-size: 13px; color: #7c3aed; font-weight: 600; margin-top: 4px;">
-                ${hours30d.toFixed(1)} h gespart · ${avgPct30d.toFixed(1)} %
-              </div>
-            </div>
+            `).join('')}
           </div>
         </div>
 

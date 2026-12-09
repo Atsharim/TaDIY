@@ -70,6 +70,7 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+PARALLEL_UPDATES = 0
 
 
 HUB_SELECT_TYPES: tuple[SelectEntityDescription, ...] = (
