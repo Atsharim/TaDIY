@@ -385,6 +385,10 @@ class TrvManager:
                     )
                     if isinstance(raw_cal, (int, float)):
                         calibrated = float(raw_cal)
+                        # Fehlerursache: Im Standard-Modus schob trv_temp + 2.5/+1.5/+1.0 den
+                        # TRV-Sollwert am heißen Heizkörper auf 30°C hoch (Überschwinger),
+                        # während trv_temp - 1.0 beim Abschalten das Ventil nicht sicher schloss
+                        # (Nachheizen / valve_stuck_open).
                         if (
                             should_heat is True
                             and isinstance(room_temp, (int, float))
@@ -392,18 +396,18 @@ class TrvManager:
                         ):
                             deficit = trv_target - room_temp
                             if deficit >= 1.5:
-                                calibrated = max(calibrated, trv_temp + 2.5)
+                                calibrated = max(calibrated, trv_temp + 2.0)
                             elif deficit >= 0.5:
-                                calibrated = max(calibrated, trv_temp + 1.5)
+                                calibrated = max(calibrated, trv_temp + 1.2)
                             elif deficit > 0.1:
-                                calibrated = max(calibrated, trv_temp + 1.0)
+                                calibrated = max(calibrated, trv_temp + 0.8)
                         elif (
                             should_heat is False
                             and desired_hvac == "heat"
                             and isinstance(trv_temp, (int, float))
                         ):
-                            # Close temperature-controlled TRV gently without dropping to uncalibrated room target
-                            calibrated = min(calibrated, trv_temp - 1.0)
+                            # Close temperature-controlled TRV firmly without dropping to uncalibrated room target
+                            calibrated = min(calibrated, trv_temp - 2.0)
                         calibration_offset = calibrated - trv_target
 
                 # Clamp calibrated target to TRV hardware limits

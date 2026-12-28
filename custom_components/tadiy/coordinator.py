@@ -41,6 +41,7 @@ from .const import (
     CONF_DYNAMIC_NIGHT_START_HOUR,
     CONF_DYNAMIC_NIGHT_TEMP,
     CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_RULES,
     CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
@@ -86,6 +87,7 @@ from .const import (
     CONF_WINDOW_HOUSE_SETBACK_DELTA,
     CONF_WINDOW_NEIGHBOR_SETBACK_DELTA,
     CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED,
+    CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
     CONF_WINDOW_SENSORS,
     DEFAULT_AWAY_TEMPERATURE,
     DEFAULT_COUPLING_STRENGTH,
@@ -114,7 +116,6 @@ from .const import (
     DEFAULT_TRV_MODE,
     DEFAULT_USE_EARLY_START,
     DEFAULT_USE_HEATING_CURVE,
-    DEFAULT_USE_PID_CONTROL,
     DEFAULT_USE_ROOM_COUPLING,
     DEFAULT_USE_WEATHER_PREDICTION,
     DEFAULT_VALVE_PROTECTION_DAY,
@@ -125,8 +126,10 @@ from .const import (
     DEFAULT_WINDOW_NEIGHBOR_SETBACK_DELTA,
     DEFAULT_WINDOW_NEIGHBOR_SETBACK_ENABLED,
     DEFAULT_WINDOW_OPEN_TIMEOUT,
+    DEFAULT_WINDOW_POST_CLOSE_SETBACK_MINUTES,
     DOMAIN,
     HUB_MODE_DYNAMIC,
+    HUB_MODE_HOLIDAY,
     HUB_MODE_HOMEOFFICE,
     HUB_MODE_NORMAL,
     HUB_UPDATE_INTERVAL,
@@ -146,7 +149,7 @@ from .const import (
     STORAGE_VERSION_SCHEDULES,
 )
 from .core.control import HeatingController, PIDConfig, PIDHeatingController
-from .core.dynamic_mode import DynamicHubConfig, DynamicModeManager
+from .core.dynamic_mode import DynamicHubConfig, DynamicModeManager, DynamicRule
 from .core.early_start import EarlyStartCalculator, HeatUpModel
 from .core.heating_curve import HeatingCurve, HeatingCurveConfig
 from .core.location import LocationManager
@@ -276,11 +279,24 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 CONF_WINDOW_HOUSE_SETBACK_DELTA, DEFAULT_WINDOW_HOUSE_SETBACK_DELTA
             )
         )
+        self.window_post_close_setback_minutes: int = max(
+            0,
+            min(
+                60,
+                int(
+                    config_data.get(
+                        CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
+                        DEFAULT_WINDOW_POST_CLOSE_SETBACK_MINUTES,
+                    )
+                ),
+            ),
+        )
+        self._last_window_closed_at: datetime | None = None
 
         # Update global settings now that all attributes are initialized
         self._update_global_settings()
 
-        # Single-day homeoffice tracking
+        # Single-day homeoffice & holiday tracking
         self._homeoffice_started_date = (
             dt_util.now().date() if self.hub_mode == HUB_MODE_HOMEOFFICE else None
         )
@@ -289,6 +305,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
         )
         self._homeoffice_tomorrow: bool = False
         self._homeoffice_tomorrow_set_date = None
+        self._holiday_until: date | None = None
 
         self.data = {
             "hub": True,
@@ -348,6 +365,11 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             ),
             night_end_hour=int(self.config_data.get(CONF_DYNAMIC_NIGHT_END_HOUR, 6)),
             night_temp=float(self.config_data.get(CONF_DYNAMIC_NIGHT_TEMP, 17.5)),
+            rules=[
+                DynamicRule.from_dict(r)
+                for r in (self.config_data.get(CONF_DYNAMIC_RULES, []) or [])
+                if isinstance(r, dict)
+            ],
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -424,6 +446,20 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                     self.set_hub_mode(HUB_MODE_NORMAL)
                     await self.async_save_schedules()
 
+            # Auto-reset holiday mode once holiday_until date has passed
+            if (
+                self.hub_mode == HUB_MODE_HOLIDAY
+                and self._holiday_until is not None
+                and today > self._holiday_until
+            ):
+                _LOGGER.info(
+                    "TaDIY: Holiday mode expired (until=%s), resetting hub mode to normal",
+                    self._holiday_until.isoformat(),
+                )
+                self._holiday_until = None
+                self.set_hub_mode(HUB_MODE_NORMAL)
+                await self.async_save_schedules()
+
             # Update weather forecast periodically (every 30 min)
             await self._update_weather_forecast()
 
@@ -454,6 +490,16 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 "hub_mode": self.hub_mode,
                 "frost_protection_temp": self.frost_protection_temp,
                 "homeoffice_tomorrow": getattr(self, "_homeoffice_tomorrow", False),
+                "holiday_until": (
+                    self._holiday_until.isoformat()
+                    if getattr(self, "_holiday_until", None)
+                    else None
+                ),
+                "holiday_days_remaining": (
+                    max(0, (self._holiday_until - dt_util.now().date()).days + 1)
+                    if getattr(self, "_holiday_until", None)
+                    else 0
+                ),
                 "global_offset_temp": self.global_offset_temp,
                 "global_offset_step": self.global_offset_step,
                 "global_offset_mode": self.global_offset_mode,
@@ -467,6 +513,7 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED: self.window_neighbor_setback_enabled,
                 CONF_WINDOW_NEIGHBOR_SETBACK_DELTA: self.window_neighbor_setback_delta,
                 CONF_WINDOW_HOUSE_SETBACK_DELTA: self.window_house_setback_delta,
+                CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES: self.window_post_close_setback_minutes,
                 CONF_DHW_TEMP_SENSOR: self.dhw_temp_sensor,
             }
 
@@ -618,6 +665,19 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                         DEFAULT_WINDOW_HOUSE_SETBACK_DELTA,
                     )
                 )
+            if CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES in self.config_data:
+                self.window_post_close_setback_minutes = max(
+                    0,
+                    min(
+                        60,
+                        int(
+                            self.config_data.get(
+                                CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
+                                DEFAULT_WINDOW_POST_CLOSE_SETBACK_MINUTES,
+                            )
+                        ),
+                    ),
+                )
 
         early_offset = self.config_data.get(
             CONF_EARLY_START_OFFSET,
@@ -744,6 +804,11 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                     self,
                     "window_house_setback_delta",
                     DEFAULT_WINDOW_HOUSE_SETBACK_DELTA,
+                ),
+                CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES: getattr(
+                    self,
+                    "window_post_close_setback_minutes",
+                    DEFAULT_WINDOW_POST_CLOSE_SETBACK_MINUTES,
                 ),
                 CONF_DEFAULT_TRV_MODE: self.config_data.get(
                     CONF_DEFAULT_TRV_MODE, DEFAULT_TRV_MODE
@@ -950,6 +1015,29 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             except (ValueError, TypeError):
                 self._homeoffice_tomorrow_set_date = None
 
+            holiday_until_str = hub_data.get("holiday_until")
+            try:
+                self._holiday_until = (
+                    date.fromisoformat(holiday_until_str) if holiday_until_str else None
+                )
+            except (ValueError, TypeError):
+                self._holiday_until = None
+
+            # Auto-reset expired holiday mode on startup
+            if (
+                self.hub_mode == HUB_MODE_HOLIDAY
+                and self._holiday_until is not None
+                and dt_util.now().date() > self._holiday_until
+            ):
+                _LOGGER.info(
+                    "TaDIY: Expired holiday mode on startup (until=%s), resetting to normal",
+                    self._holiday_until.isoformat(),
+                )
+                self._holiday_until = None
+                self.hub_mode = HUB_MODE_NORMAL
+                self.mode_changed_at = dt_util.utcnow()
+                self.hass.async_create_task(self.async_save_schedules())
+
             # Auto-reset stale homeoffice on startup
             if self.hub_mode == HUB_MODE_HOMEOFFICE:
                 single_day = self.global_settings.get(
@@ -1045,6 +1133,11 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                         if getattr(self, "_homeoffice_tomorrow_set_date", None)
                         else None
                     ),
+                    "holiday_until": (
+                        self._holiday_until.isoformat()
+                        if getattr(self, "_holiday_until", None)
+                        else None
+                    ),
                 },
                 "rooms": {},
             }
@@ -1130,8 +1223,13 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             else:
                 self._homeoffice_started_date = None
                 self._homeoffice_started_time = None
+            if mode != HUB_MODE_HOLIDAY:
+                self._holiday_until = None
             if isinstance(self.data, dict):
                 self.data["hub_mode"] = mode
+                self.data["holiday_until"] = (
+                    self._holiday_until.isoformat() if self._holiday_until else None
+                )
             if hasattr(self, "dynamic_manager"):
                 self.dynamic_manager.config = self._build_dynamic_config()
             self.async_update_listeners()
@@ -1145,6 +1243,43 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
             _LOGGER.warning(
                 "Invalid hub mode: %s (available: %s)", mode, self.custom_modes
             )
+
+    async def async_set_holiday(
+        self,
+        enabled: bool = True,
+        days: int = 1,
+        until_date: date | None = None,
+    ) -> None:
+        """Enable holiday mode (weekend schedule) for 1..N days or disable it."""
+        if not enabled:
+            self._holiday_until = None
+            if self.hub_mode == HUB_MODE_HOLIDAY:
+                self.set_hub_mode(HUB_MODE_NORMAL)
+            if isinstance(self.data, dict):
+                self.data["holiday_until"] = None
+                self.data["holiday_days_remaining"] = 0
+            await self.async_save_schedules(raise_on_error=True)
+            self.async_update_listeners()
+            return
+
+        target_until = (
+            until_date
+            if until_date is not None
+            else (dt_util.now().date() + timedelta(days=max(1, int(days)) - 1))
+        )
+        self._holiday_until = target_until
+        self.set_hub_mode(HUB_MODE_HOLIDAY)
+        if isinstance(self.data, dict):
+            self.data["holiday_until"] = target_until.isoformat()
+            self.data["holiday_days_remaining"] = max(
+                0, (target_until - dt_util.now().date()).days + 1
+            )
+        await self.async_save_schedules(raise_on_error=True)
+        self.async_update_listeners()
+        _LOGGER.info(
+            "TaDIY: Holiday mode enabled until %s",
+            target_until.isoformat(),
+        )
 
     async def async_set_homeoffice_tomorrow(self, enabled: bool = True) -> None:
         """Schedule or cancel single-day homeoffice for tomorrow."""
@@ -1267,6 +1402,29 @@ class TaDIYHubCoordinator(DataUpdateCoordinator):
                 if coord and getattr(coord, "is_window_open", False):
                     return True
         return False
+
+    def record_window_closed(self, room_name: str) -> None:
+        """Record timestamp when a window transitions from open to closed."""
+        self._last_window_closed_at = dt_util.utcnow()
+        _LOGGER.debug("Window closed recorded for room %s", room_name)
+
+    def is_post_window_setback_active(self) -> bool:
+        """Return True while post-ventilation house-wide setback is active."""
+        if not getattr(self, "window_neighbor_setback_enabled", True):
+            return False
+        minutes = int(
+            getattr(
+                self,
+                "window_post_close_setback_minutes",
+                DEFAULT_WINDOW_POST_CLOSE_SETBACK_MINUTES,
+            )
+        )
+        if minutes <= 0:
+            return False
+        last_closed = getattr(self, "_last_window_closed_at", None)
+        if last_closed is None:
+            return False
+        return (dt_util.utcnow() - last_closed).total_seconds() < minutes * 60
 
     def is_adjacent_window_open(self, adjacent_room_names: list[str]) -> bool:
         """Return True if any of the specified adjacent rooms has an open window."""
@@ -1571,6 +1729,10 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self._logger = TaDIYLogger(self)
 
         self.current_room_data: RoomData | None = None
+        self._last_decision_key: tuple[Any, ...] | None = None
+        self._last_decision_time: datetime | None = None
+        self._was_window_open: bool = False
+        self._post_window_setback: bool = False
         self._heat_model = HeatUpModel(room_name=self.room_config.name)
         self._heat_model.set_debug_callback(self._debug_callback)
         self.early_start_calculator = EarlyStartCalculator(
@@ -1713,14 +1875,17 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
         self._house_window_open: bool = False
 
         # Heating Controller with Hysteresis and optional PID
-        hysteresis = max(0.3, room_data.get(CONF_HYSTERESIS, DEFAULT_HYSTERESIS))
-        use_pid = room_data.get(CONF_USE_PID_CONTROL, DEFAULT_USE_PID_CONTROL)
+        # Fehlerursache: __init__ las use_pid_control und hysteresis direkt aus rohem
+        # room_data statt aus self.room_config, sodass Hub-default_trv_mode ("sonoff_pid")
+        # und Hub-Hysterese nie an Räume vererbt wurden.
+        hysteresis = max(0.3, self.room_config.hysteresis)
+        use_pid = self.room_config.use_pid_control
 
         if use_pid:
             pid_config = PIDConfig(
-                kp=room_data.get(CONF_PID_KP, DEFAULT_PID_KP),
-                ki=room_data.get(CONF_PID_KI, DEFAULT_PID_KI),
-                kd=room_data.get(CONF_PID_KD, DEFAULT_PID_KD),
+                kp=self.room_config.pid_kp,
+                ki=self.room_config.pid_ki,
+                kd=self.room_config.pid_kd,
             )
             self.heating_controller = PIDHeatingController(
                 pid_config, debug_fn=self._debug_callback
@@ -2807,9 +2972,10 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 )
                 base_target = adjusted
 
-        # Apply window neighbor & house setback if enabled (Punkt 2)
+        # Apply window neighbor, house-wide, and post-close setback if enabled
         self._neighbor_window_open = False
         self._house_window_open = False
+        self._post_window_setback = False
         if (
             base_target is not None
             and self.hub_coordinator
@@ -2853,6 +3019,28 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 self.debug(
                     "rooms",
                     "House-wide window open: reducing target by %.1f°C (base=%.1f°C -> %.1f°C)",
+                    delta,
+                    base_target,
+                    adjusted,
+                )
+                base_target = adjusted
+            elif (
+                not neighbor_open
+                and not house_window_open
+                and hasattr(self.hub_coordinator, "is_post_window_setback_active")
+                and self.hub_coordinator.is_post_window_setback_active()
+            ):
+                self._post_window_setback = True
+                delta = getattr(self.hub_coordinator, "window_house_setback_delta", 1.0)
+                min_limit = getattr(
+                    self.room_config,
+                    "min_temp",
+                    getattr(self.room_config, "trv_min_temp", MIN_TEMP),
+                )
+                adjusted = min(base_target, max(min_limit, base_target - delta))
+                self.debug(
+                    "rooms",
+                    "Post-window setback active: reducing target by %.1f°C (base=%.1f°C -> %.1f°C)",
                     delta,
                     base_target,
                     adjusted,
@@ -3245,6 +3433,9 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
 
         # 3. Handle Window Logic
         window_state = self._calculate_window_state(window_open)
+        if self._was_window_open and not window_state.is_open and self.hub_coordinator:
+            self.hub_coordinator.record_window_closed(self.room_config.name)
+        self._was_window_open = bool(window_state.is_open)
 
         # 4. Determine Target Temperature
         scheduled_target = self.get_scheduled_target()
@@ -3685,6 +3876,12 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 if scheduled_target
                 else "Homeoffice"
             )
+        elif hub_mode == HUB_MODE_HOLIDAY:
+            target_source = (
+                f"Urlaub / Frei (WE-Plan: {scheduled_target:.1f}°C)"
+                if scheduled_target
+                else "Urlaub / Frei (WE-Plan)"
+            )
         elif hub_mode == "off":
             target_source = "System AUS (Frostschutz)"
         elif getattr(self, "_dynamic_reason", None):
@@ -3714,6 +3911,14 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 target_source = f"Zeitplan ({sched_label}: {scheduled_target:.1f}°C)"
         else:
             target_source = "Standard-Sollwert"
+
+        if not active_override and hub_mode not in ("off", "manual"):
+            if getattr(self, "_neighbor_window_open", False):
+                target_source += " (Fenster-Absenkung Nachbar)"
+            elif getattr(self, "_house_window_open", False):
+                target_source += " (Fenster-Absenkung Wohnung)"
+            elif getattr(self, "_post_window_setback", False):
+                target_source += " (Nach-Lüften Absenkung)"
 
         # Determine human-readable decision reason
         if overheat:
@@ -3752,6 +3957,19 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
                 decision_reason = "Leerlauf / Sollwert erreicht"
 
         # 8. Create RoomData using COMMANDED target (not TRV feedback)
+        # Fehlerursache: decision_time wurde bei jedem ~5s-Poll neu auf dt_util.utcnow()
+        # gesetzt, wodurch HA bei jedem Poll ein State-Change-Event + Recorder-DB-Write
+        # erzeugte (>830.000 Writes/Woche).
+        decision_key = (
+            decision_reason,
+            self._commanded_target,
+            heating_active,
+            target_source,
+        )
+        if self._last_decision_time is None or decision_key != self._last_decision_key:
+            self._last_decision_key = decision_key
+            self._last_decision_time = dt_util.utcnow()
+
         room_data = RoomData(
             room_name=self.room_config.name,
             current_temperature=fused_temp if fused_temp is not None else 20.0,
@@ -3780,7 +3998,7 @@ class TaDIYRoomCoordinator(DataUpdateCoordinator):
             safety_problem_since=self.safety_manager.state.active_problem_since,
             target_source=target_source,
             decision_reason=decision_reason,
-            decision_time=dt_util.utcnow(),
+            decision_time=self._last_decision_time,
             active_temp_sensor=self.sensor_manager.active_sensor_id,
             sensor_fallback_active=self.sensor_manager.is_fallback_active,
             frost_emergency=frost_emergency and not overheat,

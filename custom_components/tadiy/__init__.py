@@ -65,6 +65,7 @@ from .const import (
     CONF_DYNAMIC_NIGHT_START_HOUR,
     CONF_DYNAMIC_NIGHT_TEMP,
     CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_RULES,
     CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
@@ -105,6 +106,7 @@ from .const import (
     CONF_WINDOW_NEIGHBOR_SETBACK_DELTA,
     CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED,
     CONF_WINDOW_OPEN_TIMEOUT,
+    CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
     DEFAULT_AWAY_TEMPERATURE,
     DEFAULT_BOOST_DURATION,
     DEFAULT_BOOST_TEMPERATURE,
@@ -136,6 +138,7 @@ from .const import (
     SERVICE_SET_GLOBAL_OFFSET,
     SERVICE_SET_HEATING_CURVE,
     SERVICE_SET_HOMEOFFICE_TOMORROW,
+    SERVICE_SET_HOLIDAY,
     SERVICE_SET_HUB_CONFIG,
     SERVICE_SET_HUB_MODE,
     SERVICE_SET_LOCATION_OVERRIDE,
@@ -453,7 +456,20 @@ async def async_setup_room(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady("Hub coordinator not found")
 
     # Fehleranalyse: Raum-Optionen (z. B. adjacent_rooms) müssen beim Starten aus entry.options und entry.data geladen werden.
+    # Fehlerursache: Frühere Room-Resets entfernten trv_mode/use_pid_control/use_hvac_off_for_low_temp
+    # nur aus entry.options, nicht aus entry.data — Altwerte in entry.data überschrieben dadurch
+    # dauerhaft den Hub-Default.
     combined_room_data = {**entry.data, **entry.options}
+    if not any(
+        k in entry.options
+        for k in ("trv_mode", CONF_USE_PID_CONTROL, CONF_USE_HVAC_OFF_FOR_LOW_TEMP)
+    ):
+        for stale_key in (
+            "trv_mode",
+            CONF_USE_PID_CONTROL,
+            CONF_USE_HVAC_OFF_FOR_LOW_TEMP,
+        ):
+            combined_room_data.pop(stale_key, None)
     room_coordinator = TaDIYRoomCoordinator(
         hass, entry.entry_id, combined_room_data, hub_coordinator
     )
@@ -566,6 +582,27 @@ async def async_register_services(
         enabled = call.data.get("enabled", True)
         await hub_coordinator.async_set_homeoffice_tomorrow(enabled)
         await hub_coordinator.async_request_refresh()
+
+    async def handle_set_holiday(call: ServiceCall) -> None:
+        """Enable or disable holiday mode (weekend schedule) for 1..N days or until date."""
+        from datetime import date as _date
+
+        enabled = call.data.get("enabled", True)
+        days = int(call.data.get("days", 1))
+        until_raw = call.data.get("until_date")
+        until_date = None
+        if until_raw:
+            try:
+                until_date = _date.fromisoformat(str(until_raw))
+            except ValueError as err:
+                raise HomeAssistantError(f"Invalid until_date: {until_raw}") from err
+        await hub_coordinator.async_set_holiday(
+            enabled=enabled, days=days, until_date=until_date
+        )
+        await hub_coordinator.async_request_refresh()
+        for entry_id, data in hass.data[DOMAIN].items():
+            if isinstance(data, dict) and data.get("type") == "room":
+                await data["coordinator"].async_request_refresh()
 
     async def handle_set_heating_curve(call: ServiceCall) -> None:
         room_name = call.data.get(ATTR_ROOM)
@@ -980,6 +1017,20 @@ async def async_register_services(
     )
     hass.services.async_register(
         DOMAIN,
+        SERVICE_SET_HOLIDAY,
+        handle_set_holiday,
+        schema=vol.Schema(
+            {
+                vol.Optional("enabled", default=True): cv.boolean,
+                vol.Optional("days", default=1): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=60)
+                ),
+                vol.Optional("until_date"): vol.Any(None, cv.string),
+            }
+        ),
+    )
+    hass.services.async_register(
+        DOMAIN,
         SERVICE_SET_HEATING_CURVE,
         handle_set_heating_curve,
         schema=SERVICE_SET_HEATING_CURVE_SCHEMA,
@@ -1078,6 +1129,9 @@ async def async_register_services(
             vol.Optional(CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED): cv.boolean,
             vol.Optional(CONF_WINDOW_NEIGHBOR_SETBACK_DELTA): vol.Coerce(float),
             vol.Optional(CONF_WINDOW_HOUSE_SETBACK_DELTA): vol.Coerce(float),
+            vol.Optional(CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES): vol.All(
+                vol.Coerce(int), vol.Range(min=0, max=60)
+            ),
             vol.Optional(CONF_GLOBAL_OFFSET_STEP): vol.Coerce(float),
             vol.Optional(CONF_GLOBAL_OFFSET_MODE): cv.string,
             vol.Optional(CONF_GLOBAL_OFFSET_DURATION_HOURS): vol.Coerce(float),
@@ -1128,6 +1182,7 @@ async def async_register_services(
             vol.Optional(CONF_DYNAMIC_NIGHT_START_HOUR): vol.Coerce(int),
             vol.Optional(CONF_DYNAMIC_NIGHT_END_HOUR): vol.Coerce(int),
             vol.Optional(CONF_DYNAMIC_NIGHT_TEMP): vol.Coerce(float),
+            vol.Optional(CONF_DYNAMIC_RULES): vol.All(cv.ensure_list, [dict]),
         }
     )
 
@@ -1160,6 +1215,7 @@ async def async_register_services(
             CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED,
             CONF_WINDOW_NEIGHBOR_SETBACK_DELTA,
             CONF_WINDOW_HOUSE_SETBACK_DELTA,
+            CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
             CONF_GLOBAL_OFFSET_STEP,
             CONF_GLOBAL_OFFSET_MODE,
             CONF_GLOBAL_OFFSET_DURATION_HOURS,
@@ -1196,6 +1252,7 @@ async def async_register_services(
             CONF_DYNAMIC_NIGHT_START_HOUR,
             CONF_DYNAMIC_NIGHT_END_HOUR,
             CONF_DYNAMIC_NIGHT_TEMP,
+            CONF_DYNAMIC_RULES,
         ]:
             if key in call.data:
                 val = call.data[key]
@@ -1264,6 +1321,46 @@ async def async_register_services(
                 coord, "_build_dynamic_config"
             ):
                 coord.dynamic_manager.config = coord._build_dynamic_config()
+            if "default_trv_mode" in call.data:
+                from .core.control import (
+                    HeatingController,
+                    PIDConfig,
+                    PIDHeatingController,
+                )
+
+                hub_mode_val = call.data["default_trv_mode"]
+                use_pid = hub_mode_val == "sonoff_pid"
+                use_hvac_off = hub_mode_val == "moes_hvac"
+                for item in hass.data.get(DOMAIN, {}).values():
+                    if not isinstance(item, dict) or item.get("type") != "room":
+                        continue
+                    room_entry_obj = item.get("entry")
+                    room_coord = item.get("coordinator")
+                    if not room_coord or not hasattr(room_coord, "room_config"):
+                        continue
+                    room_opts = (
+                        getattr(room_entry_obj, "options", {}) if room_entry_obj else {}
+                    )
+                    if "trv_mode" in room_opts:
+                        continue
+                    room_coord.room_config.use_pid_control = use_pid
+                    room_coord.room_config.use_hvac_off_for_low_temp = use_hvac_off
+                    current_is_pid = isinstance(
+                        getattr(room_coord, "heating_controller", None),
+                        PIDHeatingController,
+                    )
+                    if use_pid and not current_is_pid:
+                        room_coord.heating_controller = PIDHeatingController(
+                            PIDConfig(
+                                kp=room_coord.room_config.pid_kp,
+                                ki=room_coord.room_config.pid_ki,
+                                kd=room_coord.room_config.pid_kd,
+                            )
+                        )
+                    elif not use_pid and current_is_pid:
+                        room_coord.heating_controller = HeatingController()
+                    room_coord.async_update_listeners()
+                    hass.async_create_task(room_coord.async_request_refresh())
             coord.async_update_listeners()
             hass.async_create_task(coord.async_request_refresh())
         _LOGGER.info("Hub options updated via service: %s", call.data)
@@ -1420,13 +1517,18 @@ async def async_register_services(
             )
             return
 
+        new_data = dict(room_entry.data)
         new_options = dict(room_entry.options)
         if "trv_mode" in call.data:
             t_mode = call.data["trv_mode"]
             if t_mode in (None, "default"):
-                new_options.pop("trv_mode", None)
-                new_options.pop(CONF_USE_PID_CONTROL, None)
-                new_options.pop(CONF_USE_HVAC_OFF_FOR_LOW_TEMP, None)
+                for reset_key in (
+                    "trv_mode",
+                    CONF_USE_PID_CONTROL,
+                    CONF_USE_HVAC_OFF_FOR_LOW_TEMP,
+                ):
+                    new_data.pop(reset_key, None)
+                    new_options.pop(reset_key, None)
             elif t_mode == "sonoff_pid":
                 new_options["trv_mode"] = "sonoff_pid"
                 new_options[CONF_USE_PID_CONTROL] = True
@@ -1471,6 +1573,7 @@ async def async_register_services(
             if key in call.data:
                 val = call.data[key]
                 if val is None or val == "default":
+                    new_data.pop(key, None)
                     new_options.pop(key, None)
                 else:
                     new_options[key] = val
@@ -1478,6 +1581,8 @@ async def async_register_services(
         # Map tolerance to CONF_HYSTERESIS if provided
         if "tolerance" in call.data:
             if call.data["tolerance"] is None:
+                new_data.pop(CONF_HYSTERESIS, None)
+                new_data.pop("tolerance", None)
                 new_options.pop(CONF_HYSTERESIS, None)
                 new_options.pop("tolerance", None)
             else:
@@ -1486,12 +1591,12 @@ async def async_register_services(
         # Fehleranalyse: Aktualisiere sowohl data als auch options, damit adjacent_rooms und
         # Raumeinstellungen auch bei ConfigEntry-Reload erhalten bleiben.
         hass.config_entries.async_update_entry(
-            room_entry, data={**room_entry.data, **new_options}, options=new_options
+            room_entry, data={**new_data, **new_options}, options=new_options
         )
 
         # Apply immediately to running room coordinator if available
         if matched_coordinator:
-            matched_coordinator._raw_config_data = {**room_entry.data, **new_options}
+            matched_coordinator._raw_config_data = {**new_data, **new_options}
         if matched_coordinator and hasattr(matched_coordinator, "room_config"):
             hub_s = (
                 matched_coordinator.hub_coordinator.global_settings
@@ -1564,6 +1669,7 @@ async def async_register_services(
                 else:
                     use_pid = False
                     use_hvac_off = False
+                matched_coordinator.room_config.use_pid_control = use_pid
                 matched_coordinator.room_config.use_hvac_off_for_low_temp = use_hvac_off
                 current_is_pid = isinstance(
                     matched_coordinator.heating_controller, PIDHeatingController
@@ -1729,6 +1835,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass.services.async_remove(DOMAIN, SERVICE_BOOST_ALL_ROOMS)
             hass.services.async_remove(DOMAIN, SERVICE_SET_HUB_MODE)
             hass.services.async_remove(DOMAIN, SERVICE_SET_HOMEOFFICE_TOMORROW)
+            hass.services.async_remove(DOMAIN, SERVICE_SET_HOLIDAY)
             hass.services.async_remove(DOMAIN, SERVICE_SET_HEATING_CURVE)
             hass.services.async_remove(DOMAIN, SERVICE_GET_SCHEDULE)
             hass.services.async_remove(DOMAIN, SERVICE_SET_TRV_CALIBRATION)

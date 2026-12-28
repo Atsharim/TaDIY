@@ -7,6 +7,8 @@ from datetime import time
 from typing import Any
 
 from .const import (
+    HUB_MODE_DYNAMIC,
+    HUB_MODE_HOLIDAY,
     HUB_MODE_NORMAL,
     MODE_MANUAL,
     MODE_OFF,
@@ -205,8 +207,8 @@ class ScheduleStorageManager:
         Returns:
             List of schedule types (weekday/weekend for normal, daily for others)
         """
-        if mode == MODE_MANUAL or mode == MODE_OFF:
-            return []  # No schedules for these modes
+        if mode in (MODE_MANUAL, MODE_OFF, HUB_MODE_HOLIDAY, HUB_MODE_DYNAMIC):
+            return []  # No separate schedules needed for these modes
 
         if mode == HUB_MODE_NORMAL:
             return [SCHEDULE_TYPE_WEEKDAY, SCHEDULE_TYPE_WEEKEND]
@@ -217,7 +219,7 @@ class ScheduleStorageManager:
     @staticmethod
     def mode_requires_schedule(mode: str) -> bool:
         """Check if a mode requires schedule configuration."""
-        return mode not in (MODE_MANUAL, MODE_OFF)
+        return mode not in (MODE_MANUAL, MODE_OFF, HUB_MODE_HOLIDAY, HUB_MODE_DYNAMIC)
 
     @staticmethod
     def get_mode_display_name(mode: str, schedule_type: str | None = None) -> str:
@@ -225,6 +227,8 @@ class ScheduleStorageManager:
         mode_names = {
             "normal": "Normal",
             "homeoffice": "Homeoffice",
+            "holiday": "Holiday (Weekend Schedule)",
+            "dynamic": "Dynamic",
             "manual": "Manual",
             "off": "Off",
         }

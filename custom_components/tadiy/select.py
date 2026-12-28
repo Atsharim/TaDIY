@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 import logging
 from typing import Any
 
@@ -10,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_AWAY_TEMPERATURE,
@@ -34,6 +36,7 @@ from .const import (
     CONF_DYNAMIC_NIGHT_START_HOUR,
     CONF_DYNAMIC_NIGHT_TEMP,
     CONF_DYNAMIC_OFFICE_ENTITIES,
+    CONF_DYNAMIC_RULES,
     CONF_DYNAMIC_TV_ENTITIES,
     CONF_EARLY_START_MAX,
     CONF_EARLY_START_OFFSET,
@@ -64,6 +67,7 @@ from .const import (
     CONF_WINDOW_NEIGHBOR_SETBACK_DELTA,
     CONF_WINDOW_NEIGHBOR_SETBACK_ENABLED,
     CONF_WINDOW_OPEN_TIMEOUT,
+    CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES,
     DEFAULT_HOMEOFFICE_SINGLE_DAY,
     DOMAIN,
     ICON_MODE,
@@ -193,6 +197,24 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                 "homeoffice_tomorrow": getattr(
                     self.coordinator, "_homeoffice_tomorrow", False
                 ),
+                "holiday_until": (
+                    self.coordinator._holiday_until.isoformat()
+                    if isinstance(
+                        getattr(self.coordinator, "_holiday_until", None), date
+                    )
+                    else None
+                ),
+                "holiday_days_remaining": (
+                    max(
+                        0,
+                        (self.coordinator._holiday_until - dt_util.now().date()).days
+                        + 1,
+                    )
+                    if isinstance(
+                        getattr(self.coordinator, "_holiday_until", None), date
+                    )
+                    else 0
+                ),
                 "location_override": (
                     "auto"
                     if getattr(
@@ -225,6 +247,9 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                 ),
                 CONF_WINDOW_HOUSE_SETBACK_DELTA: getattr(
                     self.coordinator, "window_house_setback_delta", 1.0
+                ),
+                CONF_WINDOW_POST_CLOSE_SETBACK_MINUTES: getattr(
+                    self.coordinator, "window_post_close_setback_minutes", 15
                 ),
                 CONF_GLOBAL_OFFSET_STEP: getattr(
                     self.coordinator, "global_offset_step", 1.5
@@ -307,6 +332,12 @@ class TaDIYHubSelect(CoordinatorEntity, SelectEntity):
                 ),
                 CONF_DYNAMIC_NIGHT_END_HOUR: cfg.get(CONF_DYNAMIC_NIGHT_END_HOUR, 6),
                 CONF_DYNAMIC_NIGHT_TEMP: cfg.get(CONF_DYNAMIC_NIGHT_TEMP, 17.5),
+                CONF_DYNAMIC_RULES: cfg.get(CONF_DYNAMIC_RULES, []),
+                "dynamic_rules_status": (
+                    self.coordinator.dynamic_manager.get_rules_status()
+                    if getattr(self.coordinator, "dynamic_manager", None)
+                    else {}
+                ),
             }
         return {}
 

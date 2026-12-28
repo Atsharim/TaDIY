@@ -21,6 +21,31 @@ class TaDiyPanel extends HTMLElement {
     this._openDetails = new Set();
     this._isFormDirty = false;
     this._energyRange = '30d';
+    this._holidayUntil = null;
+    this._holidayDaysRemaining = 0;
+    this._holidayPickerOpen = false;
+    this._holidayDaysInput = 3;
+    this._dynamicRulesDraft = null;
+    // Fehlerursache: document.addEventListener in attachEventListeners() stapelte bei jedem
+    // render() neue Listener (Memory-Leak & Click-Lag). Einmalig binden und in disconnectedCallback lösen.
+    this._docClickHandler = (e) => {
+      const container = this.shadowRoot?.querySelector('.hub-mode-container');
+      const dropdown = this.shadowRoot?.querySelector('[data-dropdown]');
+      if (!dropdown || !dropdown.classList.contains('open')) return;
+      const path = e.composedPath ? e.composedPath() : [];
+      if (container && !path.includes(container)) {
+        dropdown.classList.remove('open');
+        this._hasOpenDropdown = false;
+      }
+    };
+  }
+
+  connectedCallback() {
+    document.addEventListener('click', this._docClickHandler);
+  }
+
+  disconnectedCallback() {
+    document.removeEventListener('click', this._docClickHandler);
   }
 
   set hass(hass) {
@@ -39,6 +64,13 @@ class TaDiyPanel extends HTMLElement {
   }
 
   _shouldRerender(oldHass, newHass) {
+    // Never rebuild DOM while a +/- click debounce timer is still pending
+    for (const pending of this._pendingRoomTargets.values()) {
+      if (!pending.sent) {
+        return false;
+      }
+    }
+
     // If on schedules tab, pass hass to the embedded schedule card without rebuilding panel DOM
     if (this._activeTab === 'schedules') {
       const scheduleCard = this.shadowRoot.querySelector('tadiy-schedule-card');
@@ -116,14 +148,16 @@ class TaDiyPanel extends HTMLElement {
 
     const card = this.shadowRoot?.querySelector(`.room-card[data-room="${entityId}"]`);
     const label = card?.querySelector('.target-temp-label');
-    if (label) label.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
+    if (label) label.textContent = `Sollwert: ${temperature.toFixed(1)} °C`;
     const tadoLabel = this.shadowRoot?.querySelector(`.tado-step-btn[data-entity="${entityId}"]`)
       ?.closest('.tado-temp-control')
       ?.querySelector('.tado-target-label');
-    if (tadoLabel) tadoLabel.textContent = `Sollwert: ${temperature.toFixed(1)}°C`;
+    if (tadoLabel) tadoLabel.textContent = `Sollwert: ${temperature.toFixed(1)} °C`;
+    const effectiveLabel = this.shadowRoot?.querySelector(`[data-effective-target="${entityId}"]`);
+    if (effectiveLabel) effectiveLabel.textContent = `${temperature.toFixed(1)} °C`;
 
     clearTimeout(pending?.timer);
-    const request = { target: temperature, sent: false, expiresAt: Date.now() + 4000 };
+    const request = { target: temperature, sent: false, expiresAt: Date.now() + 4500 };
     request.timer = setTimeout(async () => {
       request.sent = true;
       request.timer = null;
@@ -139,7 +173,7 @@ class TaDiyPanel extends HTMLElement {
           this._pendingRoomTargets.delete(entityId);
         }
       }
-    }, 150);
+    }, 350);
     this._pendingRoomTargets.set(entityId, request);
   }
 
@@ -365,6 +399,8 @@ class TaDiyPanel extends HTMLElement {
       this._hubModeEntityId = hubModeEntity.entity_id;
       this._hubAttributes = hubModeEntity.attributes || {};
       this._homeofficeTomorrow = !!this._hubAttributes.homeoffice_tomorrow;
+      this._holidayUntil = this._hubAttributes.holiday_until || null;
+      this._holidayDaysRemaining = Number(this._hubAttributes.holiday_days_remaining || 0);
       this._locationOverride = this._hubAttributes.location_override || 'auto';
       this._awayPhase = this._hubAttributes.away_phase || 'inactive';
 
@@ -532,6 +568,7 @@ class TaDiyPanel extends HTMLElement {
           background: #10b981;
         }
         .hub-mode-dot.homeoffice { background: #3b82f6; }
+        .hub-mode-dot.holiday { background: #14b8a6; }
         .hub-mode-dot.dynamic { background: #8b5cf6; }
         .hub-mode-dot.away { background: #f59e0b; }
         .hub-mode-dot.off { background: #94a3b8; }
@@ -1488,6 +1525,9 @@ class TaDiyPanel extends HTMLElement {
         <button class="nav-tab ${this._activeTab === 'schedules' ? 'active' : ''}" data-tab="schedules">
           📅 Wochen- & Modus-Zeitpläne
         </button>
+        <button class="nav-tab ${this._activeTab === 'dynamic' ? 'active' : ''}" data-tab="dynamic">
+          🧠 Dynamisch / Regeln
+        </button>
         <button class="nav-tab ${this._activeTab === 'system' ? 'active' : ''}" data-tab="system">
           ⚙️ Kessel & Systemstatus
         </button>
@@ -1501,6 +1541,7 @@ class TaDiyPanel extends HTMLElement {
       ${this._activeTab === 'comfort' ? this.renderComfortTab(openWindowsCount) : ''}
       ${this._activeTab === 'energy' ? this.renderEnergyTab() : ''}
       ${this._activeTab === 'schedules' ? this.renderSchedulesTab() : ''}
+      ${this._activeTab === 'dynamic' ? this.renderDynamicTab() : ''}
       ${this._activeTab === 'system' ? this.renderSystemTab(heatingCount) : ''}
       ${this._activeTab === 'trvs' ? this.renderTrvsTab() : ''}
     `;
@@ -1601,6 +1642,26 @@ class TaDiyPanel extends HTMLElement {
           <button class="quick-btn-homeoffice ${this._homeofficeTomorrow ? 'active' : ''}" data-action="toggle-homeoffice-tomorrow" title="Homeoffice für morgen vormerken (aktiviert sich morgen früh automatisch bis Feierabend)">
             📅 ${this._homeofficeTomorrow ? 'Homeoffice Morgen aktiv' : 'Homeoffice Morgen'}
           </button>
+          <button class="quick-btn-homeoffice ${this._hubMode === 'holiday' ? 'active' : ''}" data-action="toggle-holiday-today" title="Heute wie Wochenende heizen (automatischer Rückfall morgen auf Normal)">
+            🌴 ${this._hubMode === 'holiday' && this._holidayDaysRemaining === 1 ? 'Heute frei aktiv' : 'Heute frei (1T)'}
+          </button>
+          ${this._hubMode === 'holiday' && this._holidayUntil ? `
+            <div style="display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 20px; background: rgba(20, 184, 166, 0.16); border: 1px solid #14b8a6; color: #0f766e; font-size: 13px; font-weight: 700;">
+              <span>🌴 Urlaub bis ${this._holidayUntil.slice(8, 10)}.${this._holidayUntil.slice(5, 7)}. (${this._holidayDaysRemaining}T)</span>
+              <button data-action="cancel-holiday" title="Urlaub beenden" style="background: none; border: none; color: #0f766e; font-weight: bold; cursor: pointer; padding: 0 4px; font-size: 14px; line-height: 1;">✕</button>
+            </div>
+          ` : (this._holidayPickerOpen ? `
+            <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 20px; background: var(--card-background-color); border: 1px solid #14b8a6;">
+              <span style="font-size: 12px; font-weight: 600;">Tage:</span>
+              <input type="number" id="holiday-days-input" min="2" max="60" value="${this._holidayDaysInput || 3}" style="width: 48px; padding: 3px 6px; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--card-background-color); color: var(--primary-text-color); font-size: 12px;">
+              <button type="button" class="quick-btn-homeoffice active" data-action="apply-holiday-days" style="padding: 3px 10px; font-size: 12px;">Start</button>
+              <button type="button" data-action="close-holiday-picker" style="background: none; border: none; cursor: pointer; color: var(--secondary-text-color); font-size: 13px;">✕</button>
+            </div>
+          ` : `
+            <button class="quick-btn-homeoffice" data-action="open-holiday-picker" title="Urlaubsmodus für X Tage (nutzt Wochenende-Zeitplan)">
+              🗓️ Urlaub (X Tage)
+            </button>
+          `)}
           <button class="quick-btn-homeoffice ${this._locationOverride === 'home' ? 'active' : ''}" data-action="set-location-override" data-override="home" title="Anwesenheit manuell auf Zuhause setzen">
             🏠 Zuhause
           </button>
@@ -1706,7 +1767,7 @@ class TaDiyPanel extends HTMLElement {
           <div class="room-details-content">
             <div class="detail-row">
               <span class="detail-label">Effektiver Sollwert:</span>
-              <span class="detail-value">${typeof room.target_temp === 'number' ? room.target_temp.toFixed(1) + ' °C' : 'AUS'}</span>
+              <span class="detail-value" data-effective-target="${room.entity_id}">${typeof room.target_temp === 'number' ? room.target_temp.toFixed(1) + ' °C' : 'AUS'}</span>
             </div>
             <div class="detail-row">
               <span class="detail-label">Sollwert-Quelle:</span>
@@ -2364,8 +2425,12 @@ class TaDiyPanel extends HTMLElement {
               <input type="number" class="setting-input" id="setting-win-neighbor-delta" value="${hubAttrs.window_neighbor_setback_delta ?? 1.5}" step="0.5" min="0.5" max="5.0">
             </div>
             <div class="setting-item">
-              <span class="setting-label">🏠 Haus-Fallback Absenkung (°C)</span>
+              <span class="setting-label">🏠 Wohnungs-Absenkung bei/nach Lüften (°C)</span>
               <input type="number" class="setting-input" id="setting-win-house-delta" value="${hubAttrs.window_house_setback_delta ?? 1.0}" step="0.5" min="0.5" max="5.0">
+            </div>
+            <div class="setting-item">
+              <span class="setting-label">🌬️ Nach-Lüften Wohnungs-Absenkung (Min.)</span>
+              <input type="number" class="setting-input" id="setting-win-post-close-min" value="${hubAttrs.window_post_close_setback_minutes ?? 15}" step="5" min="0" max="60">
             </div>
             <div class="setting-item">
               <span class="setting-label">⚡ Offset-Schrittweite (°C)</span>
@@ -2503,10 +2568,10 @@ class TaDiyPanel extends HTMLElement {
 
             <details class="expert-settings" data-details-id="hub-dynamic-mode" ${this._openDetails && this._openDetails.has('hub-dynamic-mode') ? 'open' : ''} style="grid-column: 1 / -1; margin-top: 8px; padding: 14px 18px; background: var(--secondary-background-color, #f8fafc); border-radius: 10px; border: 1px dashed var(--divider-color, #cbd5e1);">
               <summary style="cursor: pointer; font-weight: 600; font-size: 13px; color: var(--primary-color); user-select: none;">
-                🧠 Dynamisch-Modus & Nacht-Routine (TV / Büro / Gäste / Wecker)
+                🧠 Dynamisch-Modus & Nacht-Routine (Legacy-Fallback)
               </summary>
               <p style="font-size: 12px; color: var(--secondary-text-color); margin: 8px 0 14px 0;">
-                Aktiv im Hub-Modus <strong>DYNAMIC</strong>. Kommagetrennte Entity-IDs (z.B. <code>media_player.tv, sensor.pc_leistung</code>; Leistungssensoren ab 15 W aktiv):
+                Aktiv im Hub-Modus <strong>DYNAMIC</strong>, wenn keine Regel im Tab <strong>„🧠 Dynamisch / Regeln“</strong> greift. Kommagetrennte Entity-IDs (z.B. <code>media_player.tv, sensor.pc_leistung</code>; Leistungssensoren ab 15 W aktiv):
               </p>
               <div class="settings-grid" style="margin-top: 0;">
                 <div class="setting-item">
@@ -2790,6 +2855,278 @@ class TaDiyPanel extends HTMLElement {
               }).join('')}
             </tbody>
           </table>
+        </div>
+      </div>
+    `;
+  }
+
+  _escapeAttr(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  _getAvailableDynamicEntities() {
+    if (!this._hass) return [];
+    const prefixes = ['input_boolean.', 'binary_sensor.', 'media_player.', 'switch.', 'light.', 'cover.', 'person.', 'sensor.'];
+    return Object.values(this._hass.states)
+      .filter(s => prefixes.some(p => s.entity_id.startsWith(p)))
+      .filter(s => !s.entity_id.includes('tadiy_') && !s.entity_id.includes('battery'))
+      .map(s => ({
+        entity_id: s.entity_id,
+        name: s.attributes?.friendly_name || s.entity_id,
+        state: s.state,
+      }))
+      .sort((a, b) => a.entity_id.localeCompare(b.entity_id));
+  }
+
+  _ensureDynamicDraft() {
+    if (this._dynamicRulesDraft !== null) return this._dynamicRulesDraft;
+    const saved = Array.isArray(this._hubAttributes?.dynamic_rules) ? this._hubAttributes.dynamic_rules : [];
+    this._dynamicRulesDraft = JSON.parse(JSON.stringify(saved));
+    return this._dynamicRulesDraft;
+  }
+
+  _createDynamicTemplate(tpl) {
+    const uid = `rule_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    const findRoom = (kw) => {
+      const hit = (this._rooms || []).find(r => r.name.toLowerCase().includes(kw));
+      return hit ? hit.name : null;
+    };
+    const tvList = Array.isArray(this._hubAttributes?.dynamic_tv_entities) ? this._hubAttributes.dynamic_tv_entities : [];
+    const offList = Array.isArray(this._hubAttributes?.dynamic_office_entities) ? this._hubAttributes.dynamic_office_entities : [];
+    const guestList = Array.isArray(this._hubAttributes?.dynamic_guest_entities) ? this._hubAttributes.dynamic_guest_entities : [];
+
+    if (tpl === 'sleep') {
+      const conds = [];
+      tvList.forEach(e => conds.push({ entity_id: e, operator: 'inactive', value: null }));
+      offList.forEach(e => conds.push({ entity_id: e, operator: 'inactive', value: null }));
+      guestList.forEach(e => conds.push({ entity_id: e, operator: 'inactive', value: null }));
+      if (conds.length === 0) conds.push({ entity_id: '', operator: 'inactive', value: null });
+      return {
+        id: uid,
+        name: 'Schlafen (Nacht-Absenkung)',
+        enabled: true,
+        logic: 'all',
+        conditions: conds,
+        target_rooms: ['all'],
+        action_type: 'max_temp',
+        temperature: 17.5,
+        time_start: '21:00',
+        time_end: '06:30',
+        hold_minutes: 10,
+        priority: 100,
+      };
+    }
+    if (tpl === 'living') {
+      const wz = findRoom('wohn');
+      const conds = tvList.length > 0
+        ? tvList.map(e => ({ entity_id: e, operator: 'active', value: null }))
+        : [{ entity_id: '', operator: 'active', value: null }];
+      return {
+        id: uid,
+        name: 'Wohnzimmer aktiv (TV/Abend)',
+        enabled: true,
+        logic: 'any',
+        conditions: conds,
+        target_rooms: wz ? [wz] : ['all'],
+        action_type: 'min_temp',
+        temperature: 21.5,
+        time_start: '',
+        time_end: '',
+        hold_minutes: 15,
+        priority: 60,
+      };
+    }
+    if (tpl === 'office') {
+      const buero = findRoom('buero') || findRoom('büro');
+      const conds = offList.length > 0
+        ? offList.map(e => ({ entity_id: e, operator: 'active', value: null }))
+        : [{ entity_id: '', operator: 'active', value: null }];
+      return {
+        id: uid,
+        name: 'Büro aktiv (PC/Arbeit)',
+        enabled: true,
+        logic: 'any',
+        conditions: conds,
+        target_rooms: buero ? [buero] : ['all'],
+        action_type: 'min_temp',
+        temperature: 21.0,
+        time_start: '',
+        time_end: '',
+        hold_minutes: 20,
+        priority: 60,
+      };
+    }
+    return {
+      id: uid,
+      name: 'Neue Regel',
+      enabled: true,
+      logic: 'all',
+      conditions: [{ entity_id: '', operator: 'active', value: null }],
+      target_rooms: ['all'],
+      action_type: 'min_temp',
+      temperature: 21.0,
+      time_start: '',
+      time_end: '',
+      hold_minutes: 10,
+      priority: 50,
+    };
+  }
+
+  renderDynamicTab() {
+    const rules = this._ensureDynamicDraft();
+    const isDynamicActive = this._hubMode === 'dynamic';
+    const liveStatus = this._hubAttributes?.dynamic_rules_status || {};
+    const entities = this._getAvailableDynamicEntities();
+    const datalistId = 'tadiy-dyn-entities-datalist';
+
+    const statusBadge = (ruleId) => {
+      const st = liveStatus[ruleId];
+      if (!isDynamicActive || !st) return '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(148,163,184,0.16);color:var(--secondary-text-color);">⚪ Inaktiv</span>';
+      if (st.status === 'active') return '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(16,185,129,0.16);color:#059669;font-weight:700;">🟢 Aktiv</span>';
+      if (st.status === 'confirming') return '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(245,158,11,0.16);color:#d97706;font-weight:700;">⏳ Bestätigt</span>';
+      if (st.status === 'holding') return '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(59,130,246,0.16);color:#2563eb;font-weight:700;">⏱️ Nachlauf</span>';
+      return '<span style="font-size:11px;padding:2px 8px;border-radius:999px;background:rgba(148,163,184,0.16);color:var(--secondary-text-color);">⚪ Inaktiv</span>';
+    };
+
+    const actionLabels = {
+      max_temp: 'Max. Temp (absenken bis)',
+      min_temp: 'Min. Temp (mind. halten)',
+      set_temp: 'Festwert setzen',
+      offset: 'Offset (±°C)',
+    };
+
+    return `
+      <datalist id="${datalistId}">
+        ${entities.map(e => `<option value="${this._escapeAttr(e.entity_id)}">${this._escapeAttr(e.name)} (${this._escapeAttr(e.state)})</option>`).join('')}
+      </datalist>
+      <div class="system-grid">
+        <div class="system-card" style="grid-column: 1 / -1; border: 1px solid ${isDynamicActive ? 'rgba(139, 92, 246, 0.45)' : 'var(--divider-color, #e2e8f0)'}; background: ${isDynamicActive ? 'linear-gradient(135deg, rgba(139, 92, 246, 0.10) 0%, rgba(59, 130, 246, 0.05) 100%)' : 'var(--card-background-color)'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;">
+            <div>
+              <h3 style="margin:0 0 4px 0;">🧠 Dynamisch / IFTTT-Regeln</h3>
+              <p style="margin:0;font-size:13px;color:var(--secondary-text-color);">
+                Geräteabhängige Heizregeln nach dem Prinzip <strong>WENN</strong> (Geräte / Zeitfenster) → <strong>DANN</strong> (Räume / Temperatur). Höchste Priorität gewinnt.
+              </p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span style="padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;background:${isDynamicActive ? 'rgba(139,92,246,0.18)' : 'rgba(148,163,184,0.16)'};color:${isDynamicActive ? '#7c3aed' : 'var(--secondary-text-color)'};">
+                ${isDynamicActive ? '🧠 DYNAMIC aktiv' : `Aktueller Modus: ${this._hubMode.toUpperCase()}`}
+              </span>
+              ${!isDynamicActive ? `
+                <button type="button" class="quick-btn-homeoffice active" data-action="activate-dynamic-mode">🧠 DYNAMIC aktivieren</button>
+              ` : ''}
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px;">
+            <button type="button" class="quick-btn-homeoffice" data-action="dyn-add-template" data-template="sleep">+ 🌙 Schlafen</button>
+            <button type="button" class="quick-btn-homeoffice" data-action="dyn-add-template" data-template="living">+ 🛋️ Wohnzimmer</button>
+            <button type="button" class="quick-btn-homeoffice" data-action="dyn-add-template" data-template="office">+ 💻 Büro</button>
+            <button type="button" class="quick-btn-homeoffice" data-action="dyn-add-template" data-template="custom">+ ➕ Eigene Regel</button>
+          </div>
+        </div>
+
+        ${rules.length === 0 ? `
+          <div class="system-card" style="grid-column: 1 / -1; text-align:center; padding: 28px; color: var(--secondary-text-color);">
+            Noch keine IFTTT-Regeln angelegt. Nutze eine der Vorlagen oben (z. B. <strong>Schlafen</strong>, <strong>Wohnzimmer</strong> oder <strong>Büro</strong>).
+          </div>
+        ` : rules.map((rule, rIdx) => {
+          const tRooms = Array.isArray(rule.target_rooms) ? rule.target_rooms : ['all'];
+          const allSelected = tRooms.includes('all');
+          return `
+            <div class="system-card" style="grid-column: 1 / -1;" data-rule-idx="${rIdx}">
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--divider-color, #e2e8f0);">
+                <div style="display:flex;align-items:center;gap:10px;flex:1;min-width:240px;">
+                  <input type="checkbox" data-dyn-field="enabled" data-ridx="${rIdx}" ${rule.enabled !== false ? 'checked' : ''} title="Regel aktiv">
+                  <input type="text" class="setting-input" data-dyn-field="name" data-ridx="${rIdx}" value="${this._escapeAttr(rule.name)}" style="font-weight:700;max-width:300px;">
+                  ${statusBadge(rule.id)}
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span style="font-size:12px;color:var(--secondary-text-color);">Prio:</span>
+                  <input type="number" class="setting-input" data-dyn-field="priority" data-ridx="${rIdx}" value="${rule.priority ?? 50}" style="width:68px;" min="1" max="999">
+                  <button type="button" data-action="dyn-del-rule" data-ridx="${rIdx}" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.1);color:#ef4444;cursor:pointer;font-weight:600;">🗑️</button>
+                </div>
+              </div>
+
+              <!-- WENN -->
+              <div style="margin-bottom:14px;">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                  <strong style="font-size:13px;">WENN</strong>
+                  <select class="setting-input" data-dyn-field="logic" data-ridx="${rIdx}" style="width:auto;padding:4px 8px;">
+                    <option value="all" ${(rule.logic || 'all') === 'all' ? 'selected' : ''}>ALLE Bedingungen wahr (UND)</option>
+                    <option value="any" ${rule.logic === 'any' ? 'selected' : ''}>MIND. EINE Bedingung wahr (ODER)</option>
+                  </select>
+                  <span style="font-size:12px;color:var(--secondary-text-color);margin-left:8px;">Zeitfenster (optional):</span>
+                  <input type="time" class="setting-input" data-dyn-field="time_start" data-ridx="${rIdx}" value="${this._escapeAttr(rule.time_start || '')}" style="width:110px;padding:4px 6px;">
+                  <span style="font-size:12px;color:var(--secondary-text-color);">bis</span>
+                  <input type="time" class="setting-input" data-dyn-field="time_end" data-ridx="${rIdx}" value="${this._escapeAttr(rule.time_end || '')}" style="width:110px;padding:4px 6px;">
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  ${(rule.conditions || []).map((cond, cIdx) => `
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                      <input type="text" list="${datalistId}" class="setting-input" data-dyn-cond="entity_id" data-ridx="${rIdx}" data-cidx="${cIdx}" value="${this._escapeAttr(cond.entity_id || '')}" placeholder="Entity-ID suchen (z.B. media_player.tv)" style="flex:2;min-width:240px;">
+                      <select class="setting-input" data-dyn-cond="operator" data-ridx="${rIdx}" data-cidx="${cIdx}" style="flex:1;min-width:160px;">
+                        <option value="active" ${(cond.operator || 'active') === 'active' ? 'selected' : ''}>ist aktiv (an / ≥15 W)</option>
+                        <option value="inactive" ${cond.operator === 'inactive' ? 'selected' : ''}>ist inaktiv (aus / &lt;15 W)</option>
+                        <option value="above" ${cond.operator === 'above' ? 'selected' : ''}>Wert größer als (&gt;)</option>
+                        <option value="below" ${cond.operator === 'below' ? 'selected' : ''}>Wert kleiner als (&lt;)</option>
+                      </select>
+                      ${(cond.operator === 'above' || cond.operator === 'below') ? `
+                        <input type="number" step="any" class="setting-input" data-dyn-cond="value" data-ridx="${rIdx}" data-cidx="${cIdx}" value="${cond.value ?? ''}" placeholder="Wert" style="width:90px;">
+                      ` : ''}
+                      <button type="button" data-action="dyn-del-cond" data-ridx="${rIdx}" data-cidx="${cIdx}" style="border:none;background:none;color:#ef4444;cursor:pointer;font-size:15px;padding:4px 8px;" title="Bedingung entfernen">✕</button>
+                    </div>
+                  `).join('')}
+                  <div>
+                    <button type="button" class="quick-btn-homeoffice" data-action="dyn-add-cond" data-ridx="${rIdx}" style="font-size:12px;padding:4px 10px;">+ Bedingung</button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- DANN -->
+              <div style="padding-top:10px;border-top:1px dashed var(--divider-color, #cbd5e1);">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                  <strong style="font-size:13px;">DANN</strong>
+                  <select class="setting-input" data-dyn-field="action_type" data-ridx="${rIdx}" style="width:auto;min-width:190px;">
+                    ${Object.entries(actionLabels).map(([k, lbl]) => `
+                      <option value="${k}" ${(rule.action_type || 'max_temp') === k ? 'selected' : ''}>${lbl}</option>
+                    `).join('')}
+                  </select>
+                  <input type="number" step="0.5" class="setting-input" data-dyn-field="temperature" data-ridx="${rIdx}" value="${rule.temperature ?? 17.5}" style="width:85px;">
+                  <span style="font-size:12px;color:var(--secondary-text-color);">°C</span>
+                  <span style="font-size:12px;color:var(--secondary-text-color);margin-left:8px;">${(rule.action_type || 'max_temp') === 'max_temp' ? 'Bestätigungszeit:' : 'Nachlaufzeit:'}</span>
+                  <input type="number" step="1" min="0" max="180" class="setting-input" data-dyn-field="hold_minutes" data-ridx="${rIdx}" value="${rule.hold_minutes ?? 10}" style="width:70px;">
+                  <span style="font-size:12px;color:var(--secondary-text-color);">Min.</span>
+                </div>
+                <div class="person-checkbox-list" style="margin-top:6px;">
+                  <label class="person-checkbox-item">
+                    <input type="checkbox" data-dyn-room="all" data-ridx="${rIdx}" ${allSelected ? 'checked' : ''}>
+                    <span>🏠 Alle Räume</span>
+                  </label>
+                  ${(this._rooms || []).map(rm => {
+                    const checked = !allSelected && tRooms.some(tr => tr.toLowerCase() === rm.name.toLowerCase());
+                    return `
+                      <label class="person-checkbox-item">
+                        <input type="checkbox" data-dyn-room="${this._escapeAttr(rm.name)}" data-ridx="${rIdx}" ${checked ? 'checked' : ''}>
+                        <span>${this._escapeAttr(rm.name)}</span>
+                      </label>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('')}
+
+        <div class="system-card" style="grid-column: 1 / -1; display:flex; justify-content:flex-end; gap:10px;">
+          <button type="button" class="btn-save-settings" data-action="dyn-save-rules" style="margin-top:0;">
+            💾 Dynamik-Regeln speichern
+          </button>
         </div>
       </div>
     `;
@@ -3138,6 +3475,9 @@ class TaDiyPanel extends HTMLElement {
         if (newTab !== this._activeTab) {
           this._activeTab = newTab;
           this._isFormDirty = false;
+          if (newTab === 'dynamic') {
+            this._dynamicRulesDraft = null;
+          }
           this.render();
         }
       });
@@ -3211,6 +3551,203 @@ class TaDiyPanel extends HTMLElement {
       });
     }
 
+    // Quick Holiday / Vacation Controls (Weekend schedule for 1 or X days)
+    const holidayTodayBtn = this.shadowRoot.querySelector('[data-action="toggle-holiday-today"]');
+    if (holidayTodayBtn && this._hass) {
+      holidayTodayBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const isOneDayHoliday = this._hubMode === 'holiday' && this._holidayDaysRemaining === 1;
+        try {
+          await this._hass.callService('tadiy', 'set_holiday', {
+            enabled: !isOneDayHoliday,
+            days: 1,
+          });
+        } catch (err) {
+          console.error('Failed to toggle holiday today:', err);
+        }
+      });
+    }
+    const openHolidayBtn = this.shadowRoot.querySelector('[data-action="open-holiday-picker"]');
+    if (openHolidayBtn) {
+      openHolidayBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._holidayPickerOpen = true;
+        this.render();
+      });
+    }
+    const closeHolidayBtn = this.shadowRoot.querySelector('[data-action="close-holiday-picker"]');
+    if (closeHolidayBtn) {
+      closeHolidayBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this._holidayPickerOpen = false;
+        this.render();
+      });
+    }
+    const holidayDaysInput = this.shadowRoot.getElementById('holiday-days-input');
+    if (holidayDaysInput) {
+      holidayDaysInput.addEventListener('input', (e) => {
+        this._holidayDaysInput = parseInt(e.target.value, 10) || 3;
+      });
+    }
+    const applyHolidayBtn = this.shadowRoot.querySelector('[data-action="apply-holiday-days"]');
+    if (applyHolidayBtn && this._hass) {
+      applyHolidayBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const days = Math.max(1, Math.min(60, parseInt(this._holidayDaysInput, 10) || 3));
+        try {
+          await this._hass.callService('tadiy', 'set_holiday', {
+            enabled: true,
+            days,
+          });
+          this._holidayPickerOpen = false;
+          this.render();
+        } catch (err) {
+          console.error('Failed to enable holiday mode:', err);
+        }
+      });
+    }
+    const cancelHolidayBtn = this.shadowRoot.querySelector('[data-action="cancel-holiday"]');
+    if (cancelHolidayBtn && this._hass) {
+      cancelHolidayBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        try {
+          await this._hass.callService('tadiy', 'set_holiday', { enabled: false });
+        } catch (err) {
+          console.error('Failed to cancel holiday mode:', err);
+        }
+      });
+    }
+
+    // Dynamic IFTTT Rules Tab Listeners
+    const activateDynBtn = this.shadowRoot.querySelector('[data-action="activate-dynamic-mode"]');
+    if (activateDynBtn && this._hubModeEntityId && this._hass) {
+      activateDynBtn.addEventListener('click', async () => {
+        try {
+          await this._hass.callService('select', 'select_option', {
+            entity_id: this._hubModeEntityId,
+            option: 'dynamic',
+          });
+          this._hubMode = 'dynamic';
+          this.render();
+        } catch (err) {
+          console.error('Failed to activate dynamic mode:', err);
+        }
+      });
+    }
+    this.shadowRoot.querySelectorAll('[data-action="dyn-add-template"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const draft = this._ensureDynamicDraft();
+        draft.push(this._createDynamicTemplate(btn.dataset.template));
+        this._isFormDirty = true;
+        this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-action="dyn-del-rule"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rIdx = parseInt(btn.dataset.ridx, 10);
+        const draft = this._ensureDynamicDraft();
+        draft.splice(rIdx, 1);
+        this._isFormDirty = true;
+        this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-action="dyn-add-cond"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rIdx = parseInt(btn.dataset.ridx, 10);
+        const draft = this._ensureDynamicDraft();
+        if (!draft[rIdx].conditions) draft[rIdx].conditions = [];
+        draft[rIdx].conditions.push({ entity_id: '', operator: 'active', value: null });
+        this._isFormDirty = true;
+        this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-action="dyn-del-cond"]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const rIdx = parseInt(btn.dataset.ridx, 10);
+        const cIdx = parseInt(btn.dataset.cidx, 10);
+        const draft = this._ensureDynamicDraft();
+        draft[rIdx].conditions.splice(cIdx, 1);
+        this._isFormDirty = true;
+        this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-dyn-field]').forEach(el => {
+      const evt = el.type === 'checkbox' || el.tagName === 'SELECT' || el.type === 'time' ? 'change' : 'input';
+      el.addEventListener(evt, () => {
+        const rIdx = parseInt(el.dataset.ridx, 10);
+        const field = el.dataset.dynField;
+        const draft = this._ensureDynamicDraft();
+        if (!draft[rIdx]) return;
+        if (field === 'enabled') draft[rIdx][field] = el.checked;
+        else if (field === 'priority' || field === 'hold_minutes') draft[rIdx][field] = parseInt(el.value, 10) || 0;
+        else if (field === 'temperature') draft[rIdx][field] = parseFloat(el.value) || 0;
+        else draft[rIdx][field] = el.value;
+        this._isFormDirty = true;
+        if (field === 'action_type') this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-dyn-cond]').forEach(el => {
+      const evt = el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evt, () => {
+        const rIdx = parseInt(el.dataset.ridx, 10);
+        const cIdx = parseInt(el.dataset.cidx, 10);
+        const field = el.dataset.dynCond;
+        const draft = this._ensureDynamicDraft();
+        const cond = draft[rIdx]?.conditions?.[cIdx];
+        if (!cond) return;
+        if (field === 'value') cond.value = el.value !== '' ? parseFloat(el.value) : null;
+        else cond[field] = el.value;
+        this._isFormDirty = true;
+        if (field === 'operator') this.render();
+      });
+    });
+    this.shadowRoot.querySelectorAll('[data-dyn-room]').forEach(cb => {
+      cb.addEventListener('change', () => {
+        const rIdx = parseInt(cb.dataset.ridx, 10);
+        const roomVal = cb.dataset.dynRoom;
+        const draft = this._ensureDynamicDraft();
+        if (!draft[rIdx]) return;
+        if (roomVal === 'all' && cb.checked) {
+          draft[rIdx].target_rooms = ['all'];
+        } else {
+          let rooms = (draft[rIdx].target_rooms || []).filter(r => r !== 'all');
+          if (cb.checked && !rooms.includes(roomVal)) rooms.push(roomVal);
+          if (!cb.checked) rooms = rooms.filter(r => r !== roomVal);
+          draft[rIdx].target_rooms = rooms.length > 0 ? rooms : ['all'];
+        }
+        this._isFormDirty = true;
+        this.render();
+      });
+    });
+    const saveDynBtn = this.shadowRoot.querySelector('[data-action="dyn-save-rules"]');
+    if (saveDynBtn && this._hass) {
+      saveDynBtn.addEventListener('click', async () => {
+        const draft = this._ensureDynamicDraft();
+        const cleanRules = draft.map(r => ({
+          ...r,
+          conditions: (r.conditions || []).filter(c => c.entity_id && c.entity_id.trim() !== ''),
+        }));
+        try {
+          saveDynBtn.textContent = '⏳ Wird gespeichert...';
+          await this._hass.callService('tadiy', 'set_hub_config', {
+            dynamic_rules: cleanRules,
+          });
+          this._dynamicRulesDraft = cleanRules;
+          this._isFormDirty = false;
+          saveDynBtn.textContent = '✅ Gespeichert!';
+          setTimeout(() => {
+            saveDynBtn.textContent = '💾 Dynamik-Regeln speichern';
+          }, 2000);
+        } catch (err) {
+          console.error('Failed to save dynamic rules:', err);
+          saveDynBtn.textContent = '❌ Fehler!';
+          setTimeout(() => {
+            saveDynBtn.textContent = '💾 Dynamik-Regeln speichern';
+          }, 3000);
+        }
+      });
+    }
+
     // Hub Mode Dropdown Toggle
     const hubBtn = this.shadowRoot.querySelector('[data-action="toggle-hub-dropdown"]');
     const hubDropdown = this.shadowRoot.querySelector('[data-dropdown]');
@@ -3221,14 +3758,6 @@ class TaDiyPanel extends HTMLElement {
         hubDropdown.classList.toggle('open');
         this._hasOpenDropdown = !isOpen;
       });
-
-      const closeDropdown = (e) => {
-        if (!hubBtn.contains(e.target) && !hubDropdown.contains(e.target)) {
-          hubDropdown.classList.remove('open');
-          this._hasOpenDropdown = false;
-        }
-      };
-      document.addEventListener('click', closeDropdown);
     }
 
     // Hub Mode Select
@@ -3438,6 +3967,7 @@ class TaDiyPanel extends HTMLElement {
         const winNeighborEnabledEl = this.shadowRoot.getElementById('setting-win-neighbor-enabled');
         const winNeighborDeltaEl = this.shadowRoot.getElementById('setting-win-neighbor-delta');
         const winHouseDeltaEl = this.shadowRoot.getElementById('setting-win-house-delta');
+        const winPostCloseMinEl = this.shadowRoot.getElementById('setting-win-post-close-min');
         const offsetStepEl = this.shadowRoot.getElementById('setting-offset-step');
         const offsetModeEl = this.shadowRoot.getElementById('setting-offset-mode');
         const offsetDurEl = this.shadowRoot.getElementById('setting-offset-duration');
@@ -3468,6 +3998,7 @@ class TaDiyPanel extends HTMLElement {
         if (winNeighborEnabledEl) serviceData.window_neighbor_setback_enabled = winNeighborEnabledEl.value === 'true';
         if (winNeighborDeltaEl && winNeighborDeltaEl.value !== '') serviceData.window_neighbor_setback_delta = parseFloat(winNeighborDeltaEl.value);
         if (winHouseDeltaEl && winHouseDeltaEl.value !== '') serviceData.window_house_setback_delta = parseFloat(winHouseDeltaEl.value);
+        if (winPostCloseMinEl && winPostCloseMinEl.value !== '') serviceData.window_post_close_setback_minutes = parseInt(winPostCloseMinEl.value, 10);
         if (offsetStepEl && offsetStepEl.value !== '') serviceData.global_offset_step = parseFloat(offsetStepEl.value);
         if (offsetModeEl) serviceData.global_offset_mode = offsetModeEl.value;
         if (offsetDurEl && offsetDurEl.value !== '') serviceData.global_offset_duration_hours = parseFloat(offsetDurEl.value);

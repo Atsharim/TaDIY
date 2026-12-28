@@ -231,6 +231,8 @@ class RoomSchedule:
                     result = self.normal_weekday
             else:
                 result = self.homeoffice_daily
+        elif mode == "holiday":
+            result = self.normal_weekend or self.normal_weekday
         else:
             # Custom mode
             result = self.get_custom_schedule(mode)

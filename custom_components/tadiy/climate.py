@@ -458,6 +458,11 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
                 timeout_mode=override_timeout,
                 next_block_time=next_block_time,
             )
+        # Fehlerursache: Disk-I/O (async_save_overrides) und TRV-Refresh liefen vor
+        # async_write_ha_state(), wodurch +/- im UI verzögert reagierte.
+        if self.coordinator.data is not None:
+            self.coordinator.data.target_temperature = float(temperature)
+            self.async_write_ha_state()
         await self.coordinator.async_save_overrides(raise_on_error=True)
         _LOGGER.info(
             "Room %s: Created override in %s mode (reference=%.1f, target=%.1f, timeout=%s)",
@@ -468,11 +473,6 @@ class TaDIYClimateEntity(CoordinatorEntity, ClimateEntity):
             override_timeout,
         )
 
-        # Fehlerursache: Erst nach vollständigem TRV-Refresh wurde der State geschrieben (1-2s Lag).
-        # Jetzt wird target_temperature sofort an HA gemeldet, bevor der Refresh läuft.
-        if self.coordinator.data is not None:
-            self.coordinator.data.target_temperature = float(temperature)
-            self.async_write_ha_state()
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self) -> None:

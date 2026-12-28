@@ -295,6 +295,10 @@
         "state": {
           "normal": "Normal",
           "homeoffice": "Home Office",
+          "holiday": "Urlaub (WE-Plan)",
+          "dynamic": "Dynamisch",
+          "manual": "Manuell",
+          "off": "Aus",
           "vacation": "Urlaub",
           "party": "Party"
         }

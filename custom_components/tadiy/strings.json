@@ -295,6 +295,10 @@
         "state": {
           "normal": "Normal",
           "homeoffice": "Home Office",
+          "holiday": "Holiday (Weekend)",
+          "dynamic": "Dynamic",
+          "manual": "Manual",
+          "off": "Off",
           "vacation": "Vacation",
           "party": "Party"
         }
